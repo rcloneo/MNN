@@ -11,12 +11,10 @@ jobs:
           ref: '3.6.2'
           path: MNN
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-
-      - uses: android-actions/setup-android@v3
 
       - name: Install Android NDK & SDK 35
         run: |
