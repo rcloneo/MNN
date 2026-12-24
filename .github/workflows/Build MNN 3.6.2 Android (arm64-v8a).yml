@@ -1,0 +1,56 @@
+name: Build MNN 3.6.2 Android (arm64-v8a)
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: alibaba/MNN
+          ref: '3.6.2'
+          path: MNN
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK & SDK 35
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - name: Build llm_demo + libMNN.so (3.6.2)
+        run: |
+          cmake -S MNN -B MNN/build_android \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMNN_LOW_MEMORY=ON -DMNN_BUILD_LLM=ON \
+            -DMNN_SUPPORT_TRANSFORMER_FUSE=ON -DMNN_ARM82=ON \
+            -DMNN_SEP_BUILD=OFF -DMNN_LLM_BUILD_DEMO=ON \
+            -DMNN_BUILD_FOR_ANDROID_COMMAND=true
+          cmake --build MNN/build_android --target llm_demo -j4
+
+      - name: Build MNN Chat APK (3.6.2 runtime)
+        run: |
+          mkdir -p MNN/project/android/build_64
+          cd MNN/project/android/build_64
+          ../build_64.sh "-DMNN_LOW_MEMORY=true -DMNN_BUILD_LLM=true -DMNN_SUPPORT_TRANSFORMER_FUSE=true -DMNN_ARM82=true -DMNN_USE_LOGCAT=true -DMNN_OPENCL=true -DLLM_SUPPORT_VISION=true -DMNN_BUILD_OPENCV=true -DMNN_IMGCODECS=true -DLLM_SUPPORT_AUDIO=true -DMNN_BUILD_AUDIO=true -DMNN_BUILD_DIFFUSION=ON -DMNN_SEP_BUILD=OFF -DCMAKE_INSTALL_PREFIX=."
+          make install
+          cd ../../../apps/Android/MnnLlmChat
+          ./gradlew assembleStandardDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mnn-pocket-android-3.6.2
+          path: |
+            MNN/build_android/**/llm_demo
+            MNN/build_android/**/libMNN.so
+            MNN/project/android/build_64/lib/libMNN.so
+            MNN/apps/Android/MnnLlmChat/app/build/outputs/apk/standard/debug/app-standard-debug.apk
+          if-no-files-found: warn
