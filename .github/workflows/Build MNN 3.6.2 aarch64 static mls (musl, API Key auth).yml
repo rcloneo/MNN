@@ -163,6 +163,27 @@ jobs:
               return std::string("请简短回答，不超过 256 字：直接说明结论和主要理由，说完就结束。");
           }
 
+          static std::string HeadWithinBudget(const std::string& s, int budget_tokens) {
+              if (CountTokenUnits(s) <= budget_tokens * 4) {
+                  return s;
+              }
+              int units = budget_tokens * 4;
+              size_t i = 0;
+              while (i < s.size()) {
+                  unsigned char c = static_cast<unsigned char>(s[i]);
+                  size_t len = 1;
+                  int need = 1;
+                  if (c < 0x80) { len = 1; need = 1; }
+                  else if (c < 0xE0) { len = 2; need = 4; }
+                  else if (c < 0xF0) { len = 3; need = 4; }
+                  else { len = 4; need = 8; }
+                  if (i + len > s.size() || need > units) { break; }
+                  units -= need;
+                  i += len;
+              }
+              return s.substr(0, i);
+          }
+
           static json GuardPromptForDevice(const json& messages) {
               if (!messages.is_array()) {
                   return messages;
@@ -197,39 +218,344 @@ jobs:
                   }
                   return out;
               }
-              std::string role = "user";
-              std::string text;
-              // Prefer the real query blocks from the newest user message that carries them.
-              for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
+
+              // Over budget: keep a small, high-value context instead of dropping everything.
+              // Quotas inside kPromptTokenBudget=384: template ~64, hint ~30, system <=64,
+              // recent history <=96, newest user query gets the remaining budget.
+              const int kSystemBudgetTokens = 64;
+              const int kHistoryBudgetTokens = 96;
+              const int kHistoryMaxMessages = 4;
+              const int kTemplateUnits = 256;
+              const int kHintUnits = brevity_hint.empty()
+                                         ? 0
+                                         : CountTokenUnits(brevity_hint) + 4;
+              int content_budget_units = kPromptTokenBudget * 4 - kTemplateUnits - kHintUnits;
+              if (content_budget_units < 128) { content_budget_units = 128; }
+
+              std::string system_text;
+              for (size_t i = 0; i < messages.size(); ++i) {
                   const auto& m = messages[i];
-                  if (!m.is_object() || !m.contains("content") || !m["content"].is_string()) { continue; }
-                  if (!m.contains("role") || !m["role"].is_string() ||
-                      m["role"].get<std::string>() != "user") { continue; }
-                  std::string q = ExtractUserQueryBlocks(m["content"].get<std::string>());
-                  if (!q.empty()) { text = q; break; }
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+                      m["role"].get<std::string>() != "system" ||
+                      !m.contains("content") || !m["content"].is_string()) { continue; }
+                  const std::string c = m["content"].get<std::string>();
+                  if (c.empty()) { continue; }
+                  if (!system_text.empty()) { system_text += "\n"; }
+                  system_text += c;
               }
-              if (text.empty()) {
-                  int idx = last_user >= 0 ? last_user : static_cast<int>(messages.size()) - 1;
-                  if (idx >= 0 && messages[idx].is_object() && messages[idx].contains("content") &&
-                      messages[idx]["content"].is_string()) {
-                      text = messages[idx]["content"].get<std::string>();
-                      if (messages[idx].contains("role") && messages[idx]["role"].is_string()) {
-                          role = messages[idx]["role"].get<std::string>();
+              std::string kept_system;
+              if (!system_text.empty()) {
+                  kept_system = HeadWithinBudget(system_text, kSystemBudgetTokens);
+              }
+              int remaining_units = content_budget_units - CountTokenUnits(kept_system);
+              if (remaining_units < 4) { remaining_units = 4; }
+
+              int target_idx = last_user;
+              std::string latest_role = "user";
+              std::string user_text;
+              if (target_idx >= 0) {
+                  const std::string raw = messages[target_idx]["content"].get<std::string>();
+                  user_text = ExtractUserQueryBlocks(raw);
+                  if (user_text.empty()) { user_text = raw; }
+              } else {
+                  for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
+                      const auto& m = messages[i];
+                      if (!m.is_object() || !m.contains("content") || !m["content"].is_string()) { continue; }
+                      target_idx = i;
+                      if (m.contains("role") && m["role"].is_string()) {
+                          latest_role = m["role"].get<std::string>();
                       }
+                      user_text = m["content"].get<std::string>();
+                      break;
                   }
               }
-              text = TailWithinBudget(text, kPromptTokenBudget - 96);
-              if (!brevity_hint.empty() && text.find(brevity_hint) == std::string::npos) {
-                  text += "\n\n" + brevity_hint;
+              if (CountTokenUnits(user_text) > remaining_units) {
+                  user_text = TailWithinBudget(user_text, remaining_units / 4);
               }
-              std::cout << "[prompt-guard] prompt ~" << (units / 4) << " tokens, kept "
-                        << text.size() << " chars: " << text.substr(0, 160) << std::endl;
+              int user_units = CountTokenUnits(user_text);
+              remaining_units -= user_units;
+              if (remaining_units < 0) { remaining_units = 0; }
+
+              int history_budget_units = remaining_units;
+              const int kHistoryCapUnits = kHistoryBudgetTokens * 4;
+              if (history_budget_units > kHistoryCapUnits) { history_budget_units = kHistoryCapUnits; }
+              std::vector<json> history_rev;
+              const int history_end = (target_idx >= 0) ? target_idx : static_cast<int>(messages.size());
+              for (int i = history_end - 1;
+                   i >= 0 && history_budget_units > 0 && static_cast<int>(history_rev.size()) < kHistoryMaxMessages;
+                   --i) {
+                  const auto& m = messages[i];
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+                      !m.contains("content") || !m["content"].is_string()) { continue; }
+                  const std::string r = m["role"].get<std::string>();
+                  if (r != "user" && r != "assistant") { continue; }
+                  std::string c = m["content"].get<std::string>();
+                  if (c.empty()) { continue; }
+                  if (r == "user") {
+                      const std::string q = ExtractUserQueryBlocks(c);
+                      if (!q.empty()) {
+                          c = q;
+                      } else if (CountTokenUnits(c) > history_budget_units) {
+                          continue;
+                      }
+                  }
+                  bool trimmed_here = false;
+                  int cu = CountTokenUnits(c);
+                  if (cu > history_budget_units) {
+                      c = TailWithinBudget(c, history_budget_units / 4);
+                      cu = CountTokenUnits(c);
+                      trimmed_here = true;
+                  }
+                  if (cu <= 0) { continue; }
+                  json hm;
+                  hm["role"] = r;
+                  hm["content"] = c;
+                  history_rev.push_back(hm);
+                  history_budget_units -= cu;
+                  if (trimmed_here) { break; }
+              }
+
               json trimmed = json::array();
-              json msg;
-              msg["role"] = role;
-              msg["content"] = text;
-              trimmed.push_back(msg);
+              if (!kept_system.empty()) {
+                  json sm;
+                  sm["role"] = "system";
+                  sm["content"] = kept_system;
+                  trimmed.push_back(sm);
+              }
+              for (int i = static_cast<int>(history_rev.size()) - 1; i >= 0; --i) {
+                  trimmed.push_back(history_rev[i]);
+              }
+              if (!brevity_hint.empty() && latest_role == "user" &&
+                  user_text.find(brevity_hint) == std::string::npos) {
+                  user_text += "\n\n" + brevity_hint;
+              }
+              json um;
+              um["role"] = latest_role;
+              um["content"] = user_text;
+              trimmed.push_back(um);
+
+              int kept_chars = static_cast<int>(kept_system.size());
+              for (size_t i = 0; i < history_rev.size(); ++i) {
+                  kept_chars += static_cast<int>(history_rev[i]["content"].get<std::string>().size());
+              }
+              kept_chars += static_cast<int>(user_text.size());
+              std::cout << "[prompt-guard] prompt ~" << (units / 4) << " tokens, kept "
+                        << kept_chars << " chars (msgs=" << trimmed.size()
+                        << "): " << user_text.substr(0, 160) << std::endl;
               return trimmed;
+          }
+
+          // --- Brevity-instruction echo cleanup ---
+          // The 0.3B model sometimes copies the appended instruction (or its tail, after
+          // the colon) into the beginning of the answer. Build echo patterns dynamically
+          // from the active hint so custom MNN_MLS_BREVITY_HINT values work too.
+          static size_t EchoUtf8CharLenAt(const std::string& s, size_t pos) {
+              if (pos >= s.size()) { return 0; }
+              unsigned char c = static_cast<unsigned char>(s[pos]);
+              if (c < 0x80) { return 1; }
+              if ((c & 0xE0) == 0xC0) { return 2; }
+              if ((c & 0xF0) == 0xE0) { return 3; }
+              if ((c & 0xF8) == 0xF0) { return 4; }
+              return 1;
+          }
+
+          static bool IsEchoSeparatorAt(const std::string& s, size_t pos, size_t* adv) {
+              if (pos >= s.size()) { return false; }
+              const char c = s[pos];
+              if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+                  c == ',' || c == '.' || c == ':' || c == ';' || c == '!' || c == '?' ||
+                  c == '-' || c == '(' || c == ')' || c == '"') {
+                  *adv = 1;
+                  return true;
+              }
+              static const std::string utf8_seps[] = {
+                  "，", "。", "：", "；", "！", "？", "、", "…", "—", "（", "）", "“", "”"
+              };
+              const size_t count = sizeof(utf8_seps) / sizeof(utf8_seps[0]);
+              for (size_t i = 0; i < count; ++i) {
+                  if (s.compare(pos, utf8_seps[i].size(), utf8_seps[i]) == 0) {
+                      *adv = utf8_seps[i].size();
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static std::string TrimAsciiWhitespace(const std::string& s) {
+              size_t a = 0;
+              size_t b = s.size();
+              while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) { ++a; }
+              while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) { --b; }
+              return s.substr(a, b - a);
+          }
+
+          static std::string StripTrailingEchoPunct(const std::string& s) {
+              size_t end = s.size();
+              static const std::string utf8_seps[] = {"，", "。", "：", "；", "！", "？", "、", "…", "—"};
+              const size_t count = sizeof(utf8_seps) / sizeof(utf8_seps[0]);
+              while (end > 0) {
+                  const char c = s[end - 1];
+                  if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+                      c == ',' || c == '.' || c == ':' || c == ';' || c == '!' || c == '?') {
+                      --end;
+                      continue;
+                  }
+                  bool cut = false;
+                  for (size_t i = 0; i < count; ++i) {
+                      const size_t len = utf8_seps[i].size();
+                      if (end >= len && s.compare(end - len, len, utf8_seps[i]) == 0) {
+                          end -= len;
+                          cut = true;
+                          break;
+                      }
+                  }
+                  if (!cut) { break; }
+              }
+              return s.substr(0, end);
+          }
+
+          static bool EchoPatternExists(const std::vector<std::string>& pats, const std::string& p) {
+              for (size_t i = 0; i < pats.size(); ++i) {
+                  if (pats[i] == p) { return true; }
+              }
+              return false;
+          }
+
+          static void AddEchoPattern(std::vector<std::string>& pats, const std::string& raw) {
+              const std::string p = TrimAsciiWhitespace(raw);
+              if (p.size() < 6) { return; }
+              if (!EchoPatternExists(pats, p)) { pats.push_back(p); }
+              const std::string q = StripTrailingEchoPunct(p);
+              if (q.size() >= 6 && !EchoPatternExists(pats, q)) { pats.push_back(q); }
+          }
+
+          static void AppendEchoClausePatterns(const std::string& text, std::vector<std::string>& pats) {
+              // 12 bytes (4 CJK chars) keeps clauses like "说完就结束" so a partially echoed
+              // hint is fully removed; short patterns are only matched when followed by a
+              // separator or the end of the text (see EvaluateBrevityEchoProbe), which keeps
+              // legitimate replies that merely start with the same words intact.
+              const size_t kMinClauseBytes = 12;
+              std::string cur;
+              size_t i = 0;
+              while (i < text.size()) {
+                  size_t adv = 0;
+                  if (IsEchoSeparatorAt(text, i, &adv)) {
+                      if (cur.size() >= kMinClauseBytes && !EchoPatternExists(pats, cur)) { pats.push_back(cur); }
+                      cur.clear();
+                      i += adv;
+                  } else {
+                      const size_t cl = EchoUtf8CharLenAt(text, i);
+                      if (cl == 0) { break; }
+                      cur.append(text, i, cl);
+                      i += cl;
+                  }
+              }
+              if (cur.size() >= kMinClauseBytes && !EchoPatternExists(pats, cur)) { pats.push_back(cur); }
+          }
+
+          static std::vector<std::string> BuildBrevityEchoPatterns(const std::string& hint) {
+              std::vector<std::string> pats;
+              if (hint.empty()) { return pats; }
+              AddEchoPattern(pats, hint);
+              size_t colon = hint.rfind("：");
+              const size_t colon_ascii = hint.rfind(':');
+              if (colon == std::string::npos || (colon_ascii != std::string::npos && colon_ascii > colon)) {
+                  colon = colon_ascii;
+              }
+              if (colon != std::string::npos) {
+                  const size_t colon_len = (hint.compare(colon, 3, "：") == 0) ? 3 : 1;
+                  const std::string prefix = hint.substr(0, colon);
+                  const std::string suffix = hint.substr(colon + colon_len);
+                  AddEchoPattern(pats, prefix);
+                  AddEchoPattern(pats, suffix);
+                  AppendEchoClausePatterns(suffix, pats);
+              }
+              return pats;
+          }
+
+          // Streaming-friendly decision: returns false while probe could still become an
+          // echoed hint prefix (caller holds it); returns true once final and writes the
+          // bytes to emit into cleaned. Leading echo clauses and separators are removed;
+          // if no echo is present the original probe (including leading spaces) is kept.
+          // Patterns shorter than kShortPatternBytes (e.g. the "说完就结束" clause) are
+          // only accepted when followed by a separator or the end of the text, so a real
+          // answer that merely starts with those words is not stripped.
+          static bool EvaluateBrevityEchoProbe(const std::string& probe,
+                                               const std::vector<std::string>& patterns,
+                                               bool end,
+                                               std::string& cleaned) {
+              const size_t kShortPatternBytes = 24;
+              cleaned.clear();
+              if (patterns.empty()) { cleaned = probe; return true; }
+              size_t start = 0;
+              while (start < probe.size() &&
+                     (probe[start] == ' ' || probe[start] == '\t' || probe[start] == '\r' || probe[start] == '\n')) {
+                  ++start;
+              }
+              if (start >= probe.size()) {
+                  if (end) { cleaned = probe; return true; }
+                  return false;
+              }
+              size_t pos = start;
+              bool stripped = false;
+              while (true) {
+                  size_t best_len = 0;
+                  for (size_t i = 0; i < patterns.size(); ++i) {
+                      const std::string& p = patterns[i];
+                      if (p.size() <= best_len || p.size() > probe.size() - pos) { continue; }
+                      if (probe.compare(pos, p.size(), p) != 0) { continue; }
+                      if (p.size() < kShortPatternBytes) {
+                          const size_t after = pos + p.size();
+                          if (after >= probe.size()) {
+                              // Cannot tell yet whether a separator or real content follows.
+                              if (!end) { return false; }
+                          } else {
+                              size_t adv2 = 0;
+                              if (!IsEchoSeparatorAt(probe, after, &adv2)) { continue; }
+                          }
+                      }
+                      best_len = p.size();
+                  }
+                  if (best_len > 0) {
+                      pos += best_len;
+                      stripped = true;
+                      while (pos < probe.size()) {
+                          size_t adv = 0;
+                          if (!IsEchoSeparatorAt(probe, pos, &adv)) { break; }
+                          pos += adv;
+                      }
+                      if (pos >= probe.size()) {
+                          if (end) { cleaned.clear(); return true; }
+                          return false;
+                      }
+                      continue;
+                  }
+                  bool proper_prefix = false;
+                  if (pos < probe.size()) {
+                      const std::string rest = probe.substr(pos);
+                      for (size_t i = 0; i < patterns.size(); ++i) {
+                          const std::string& p = patterns[i];
+                          if (p.size() > rest.size() && p.compare(0, rest.size(), rest) == 0) {
+                              proper_prefix = true;
+                              break;
+                          }
+                      }
+                  }
+                  if (proper_prefix && !end) { return false; }
+                  cleaned = stripped ? probe.substr(pos) : probe;
+                  return true;
+              }
+          }
+
+          static std::string StripBrevityEcho(const std::string& text) {
+              if (text.empty()) { return text; }
+              const std::vector<std::string> patterns = BuildBrevityEchoPatterns(GetTrimmedPromptHint());
+              if (patterns.empty()) { return text; }
+              std::string cleaned;
+              if (EvaluateBrevityEchoProbe(text, patterns, true, cleaned)) {
+                  return cleaned;
+              }
+              return text;
           }
           // --- end S905Y2 prompt guard ---
 
@@ -475,7 +801,7 @@ jobs:
                   '    } else {\n'
                   '        saw_eop = true;\n'
                   '        std::string response_result =  response_buffer.str();\n'
-                  '        on_result(response_result);\n',
+                  '        on_result(StripBrevityEcho(response_result));\n',
                   "answer-eop-set",
               )
               text = replace_once(
@@ -486,7 +812,7 @@ jobs:
                   '  llm->response(this->is_r1_ ? ConvertToR1(prompts) : prompts, &output_ostream, "<eop>", max_new_tokens);\n'
                   '  if (!saw_eop) {\n'
                   '      if (truncated != nullptr) { *truncated = true; }\n'
-                  '      on_result(response_buffer.str());\n'
+                  '      on_result(StripBrevityEcho(response_buffer.str()));\n'
                   '  }\n',
                   "answer-truncated",
               )
@@ -503,24 +829,60 @@ jobs:
                   '                     bool* truncated, int max_new_tokens) {\n',
                   "stream-signature",
               )
-              text = replace_once(
-                  text,
+              old_stream_processor = (
                   '    std::string answer = "";\n'
-                  '    Utf8StreamProcessor processor([&on_partial, &answer](const std::string &utf8Char) {\n',
-                  '    std::string answer = "";\n'
-                  '    bool saw_eop = false;\n'
-                  '    Utf8StreamProcessor processor([&on_partial, &answer, &saw_eop](const std::string &utf8Char) {\n',
-                  "stream-eop-capture",
-              )
-              text = replace_once(
-                  text,
+                  '    Utf8StreamProcessor processor([&on_partial, &answer](const std::string &utf8Char) {\n'
+                  '        bool is_eop = (utf8Char.find("<eop>") != std::string::npos);\n'
                   '        if (is_eop) {\n'
-                  '            std::string response_result = answer;\n',
+                  '            std::string response_result = answer;\n'
+                  '            std::cout<<"response result: "<<response_result<<std::endl;\n'
+                  '            on_partial("", true);\n'
+                  '        } else {\n'
+                  '            answer += utf8Char;\n'
+                  '            on_partial(utf8Char, false);\n'
+                  '        }\n'
+                  '    });\n'
+              )
+              new_stream_processor = (
+                  '    std::string answer = "";\n'
+                  '    std::string stream_probe = "";\n'
+                  '    bool saw_eop = false;\n'
+                  '    const std::vector<std::string> echo_patterns = BuildBrevityEchoPatterns(GetTrimmedPromptHint());\n'
+                  '    bool stream_echo_resolved = echo_patterns.empty();\n'
+                  '    auto flush_stream_probe = [&](bool end) {\n'
+                  '        if (stream_echo_resolved) { return; }\n'
+                  '        std::string cleaned;\n'
+                  '        if (EvaluateBrevityEchoProbe(stream_probe, echo_patterns, end, cleaned)) {\n'
+                  '            stream_echo_resolved = true;\n'
+                  '            stream_probe.clear();\n'
+                  '            if (!cleaned.empty()) { on_partial(cleaned, false); }\n'
+                  '        }\n'
+                  '    };\n'
+                  '    Utf8StreamProcessor processor([&](const std::string &utf8Char) {\n'
+                  '        bool is_eop = (utf8Char.find("<eop>") != std::string::npos);\n'
                   '        if (is_eop) {\n'
                   '            saw_eop = true;\n'
-                  '            std::string response_result = answer;\n',
-                  "stream-eop-set",
+                  '            flush_stream_probe(true);\n'
+                  '            std::string response_result = StripBrevityEcho(answer);\n'
+                  '            std::cout<<"response result: "<<response_result<<std::endl;\n'
+                  '            on_partial("", true);\n'
+                  '        } else {\n'
+                  '            answer += utf8Char;\n'
+                  '            if (stream_echo_resolved) {\n'
+                  '                on_partial(utf8Char, false);\n'
+                  '            } else {\n'
+                  '                stream_probe += utf8Char;\n'
+                  '                std::string cleaned;\n'
+                  '                if (EvaluateBrevityEchoProbe(stream_probe, echo_patterns, false, cleaned)) {\n'
+                  '                    stream_echo_resolved = true;\n'
+                  '                    stream_probe.clear();\n'
+                  '                    if (!cleaned.empty()) { on_partial(cleaned, false); }\n'
+                  '                }\n'
+                  '            }\n'
+                  '        }\n'
+                  '    });\n'
               )
+              text = replace_once(text, old_stream_processor, new_stream_processor, "stream-processor")
               text = replace_once(
                   text,
                   '    std::ostream output_ostream(&stream_buffer);\n'
@@ -532,6 +894,7 @@ jobs:
                   '    llm->response(this->is_r1_ ? ConvertToR1(prompts) : prompts, &output_ostream, "<eop>", max_new_tokens);\n'
                   '    if (!saw_eop) {\n'
                   '        if (truncated != nullptr) { *truncated = true; }\n'
+                  '        flush_stream_probe(true);\n'
                   '        on_partial("", true);\n'
                   '    }\n'
                   '}\n',
