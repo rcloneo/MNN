@@ -20,7 +20,10 @@ jobs:
           curl -fsSL --max-time 60 \
             -o /tmp/aarch64-unknown-linux-musl.tar.xz.sha256 \
             https://github.com/cross-tools/musl-cross/releases/download/20250929/aarch64-unknown-linux-musl.tar.xz.sha256
-          (cd /tmp && sha256sum -c aarch64-unknown-linux-musl.tar.xz.sha256)
+          EXPECTED=$(tr -d ' \n' < /tmp/aarch64-unknown-linux-musl.tar.xz.sha256)
+          ACTUAL=$(sha256sum /tmp/aarch64-unknown-linux-musl.tar.xz | awk '{print $1}')
+          echo "expected=$EXPECTED actual=$ACTUAL"
+          test "$EXPECTED" = "$ACTUAL"
           tar xf /tmp/aarch64-unknown-linux-musl.tar.xz -C /opt
           test -x /opt/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-gcc
           echo "/opt/aarch64-unknown-linux-musl/bin" >> $GITHUB_PATH
