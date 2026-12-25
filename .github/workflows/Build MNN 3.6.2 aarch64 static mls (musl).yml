@@ -27,7 +27,7 @@ jobs:
           tar xf /tmp/aarch64-unknown-linux-musl.tar.xz -C /opt
           test -x /opt/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-gcc
           echo "/opt/aarch64-unknown-linux-musl/bin" >> $GITHUB_PATH
-          aarch64-unknown-linux-musl-gcc --version
+          /opt/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-gcc --version
 
       - name: Build static OpenSSL 3.0.16 for aarch64
         run: |
