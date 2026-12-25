@@ -1,0 +1,211 @@
+name: Build MNN 3.6.2 aarch64 static mls (musl, API Key auth)
+
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git curl perl make file xz-utils python3
+
+      - name: Download aarch64 musl cross toolchain (GitHub release mirror)
+        run: |
+          curl -fL --retry 3 --max-time 600 \
+            -o /tmp/aarch64-unknown-linux-musl.tar.xz \
+            https://github.com/cross-tools/musl-cross/releases/download/20250929/aarch64-unknown-linux-musl.tar.xz
+          curl -fsSL --max-time 60 \
+            -o /tmp/aarch64-unknown-linux-musl.tar.xz.sha256 \
+            https://github.com/cross-tools/musl-cross/releases/download/20250929/aarch64-unknown-linux-musl.tar.xz.sha256
+          EXPECTED=$(tr -d ' \n' < /tmp/aarch64-unknown-linux-musl.tar.xz.sha256)
+          ACTUAL=$(sha256sum /tmp/aarch64-unknown-linux-musl.tar.xz | awk '{print $1}')
+          echo "expected=$EXPECTED actual=$ACTUAL"
+          test "$EXPECTED" = "$ACTUAL"
+          tar xf /tmp/aarch64-unknown-linux-musl.tar.xz -C /opt
+          test -x /opt/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-gcc
+          echo "/opt/aarch64-unknown-linux-musl/bin" >> $GITHUB_PATH
+          /opt/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-gcc --version
+
+      - name: Build static OpenSSL 3.0.16 for aarch64
+        run: |
+          curl -fL --retry 3 --max-time 600 \
+            -o /tmp/openssl-3.0.16.tar.gz \
+            https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
+          tar xf /tmp/openssl-3.0.16.tar.gz -C /tmp
+          cd /tmp/openssl-3.0.16
+          ./Configure linux-aarch64 no-shared no-tests \
+            --cross-compile-prefix=aarch64-unknown-linux-musl- \
+            --prefix=/opt/openssl-aarch64
+          make -j4
+          make install_sw
+          ls -lh /opt/openssl-aarch64/lib/
+
+      - uses: actions/checkout@v4
+        with:
+          repository: alibaba/MNN
+          ref: '3.6.2'
+          path: MNN
+
+      - name: Patch mls_server for mandatory API Key auth
+        run: |
+          cat > /tmp/apply_api_key_patch.py <<'PYEOF'
+          #!/usr/bin/env python3
+          import sys
+          from pathlib import Path
+
+          HELPER = r'''// --- API Key authentication (S905Y2 hardened build) ---
+          static std::string GetMlsApiKey() {
+              const char* env = std::getenv("MNN_MLS_API_KEY");
+              return env ? std::string(env) : std::string();
+          }
+
+          static bool ConstantTimeEquals(const std::string& a, const std::string& b) {
+              if (a.size() != b.size()) {
+                  return false;
+              }
+              unsigned char diff = 0;
+              for (size_t i = 0; i < a.size(); ++i) {
+                  diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+              }
+              return diff == 0;
+          }
+
+          static bool CheckMlsApiKey(const httplib::Request& req, httplib::Response& res,
+                                     const std::string& expected) {
+              std::string provided;
+              const std::string auth = req.get_header_value("Authorization");
+              if (auth.rfind("Bearer ", 0) == 0) {
+                  provided = auth.substr(7);
+              } else {
+                  provided = req.get_header_value("x-api-key");
+              }
+              if (!provided.empty() && ConstantTimeEquals(provided, expected)) {
+                  return true;
+              }
+              res.status = 401;
+              res.set_header("WWW-Authenticate", "Bearer realm=\"MNN MLS\"");
+              res.set_content("{\"error\":\"Unauthorized: valid API key required.\",\"type\":\"invalid_request_error\"}", "application/json");
+              return false;
+          }
+          // --- end API Key authentication ---
+
+          '''
+
+          AUTH_GUARD = '        if (!CheckMlsApiKey(req, res, api_key)) { return; }\n'
+
+          def replace_once(text, old, new, label):
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f"ANCHOR ERROR [{label}]: expected 1 occurrence, found {count}")
+              return text.replace(old, new, 1)
+
+          cpp = Path(sys.argv[1])
+          hpp = Path(sys.argv[2])
+          text = cpp.read_text(encoding="utf-8")
+          header = hpp.read_text(encoding="utf-8")
+
+          header = replace_once(
+              header,
+              'const OPENAI_API_KEY = "no";  // put your real key or leave "no" if your server doesn\'t check it',
+              'const OPENAI_API_KEY = "";  // enter the API key configured in /system/mnn-pocket/api_key',
+              "html-key",
+          )
+          hpp.write_text(header, encoding="utf-8")
+
+          text = replace_once(
+              text,
+              '#include "mls_server.hpp"',
+              '#include "mls_server.hpp"\n#include <cstdlib>',
+              "include",
+          )
+          text = replace_once(text, 'namespace mls {\n', 'namespace mls {\n\n' + HELPER, "helpers")
+          text = replace_once(
+              text,
+              'res.set_header("Access-Control-Allow-Headers",  "Content-Type, Authorization");',
+              'res.set_header("Access-Control-Allow-Headers",  "Content-Type, Authorization, x-api-key");',
+              "cors-headers",
+          )
+          text = replace_once(
+              text,
+              'void MlsServer::Start(MNN::Transformer::Llm* llm, bool is_r1) {\n    this->is_r1_ = is_r1;',
+              'void MlsServer::Start(MNN::Transformer::Llm* llm, bool is_r1) {\n'
+              '    const std::string api_key = GetMlsApiKey();\n'
+              '    if (api_key.empty()) {\n'
+              '        std::cerr << "FATAL: MNN_MLS_API_KEY is not set; refusing to start unauthenticated server.\\n";\n'
+              '        return;\n'
+              '    }\n'
+              '    this->is_r1_ = is_r1;',
+              "start-guard",
+          )
+          text = replace_once(
+              text,
+              'server.Get("/", [this](const httplib::Request& req, httplib::Response& res) {\n        AllowCors(res);',
+              'server.Get("/", [this, &api_key](const httplib::Request& req, httplib::Response& res) {\n'
+              + AUTH_GUARD + '        AllowCors(res);',
+              "get-root",
+          )
+          text = replace_once(
+              text,
+              'server.Post("/reset", [&](const httplib::Request &req, httplib::Response &res) {\n'
+              '      printf("POST /reset\\n");\n'
+              '      AllowCors(res);',
+              'server.Post("/reset", [&](const httplib::Request &req, httplib::Response &res) {\n'
+              '      printf("POST /reset\\n");\n'
+              + AUTH_GUARD + '      AllowCors(res);',
+              "post-reset",
+          )
+          text = replace_once(
+              text,
+              'server.Post("/chat/completions", [&](const httplib::Request &req, httplib::Response &res) {\n'
+              '        std::cout << "POST /chat/completions, handled by thread: "\n'
+              '                << std::this_thread::get_id() << std::endl;\n'
+              '      AllowCors(res);',
+              'server.Post("/chat/completions", [&](const httplib::Request &req, httplib::Response &res) {\n'
+              '        std::cout << "POST /chat/completions, handled by thread: "\n'
+              '                << std::this_thread::get_id() << std::endl;\n'
+              + AUTH_GUARD + '      AllowCors(res);',
+              "post-chat",
+          )
+          cpp.write_text(text, encoding="utf-8")
+          print("API Key auth patch applied")
+          PYEOF
+          python3 /tmp/apply_api_key_patch.py \
+            MNN/transformers/llm/engine/app/mls_server.cpp \
+            MNN/transformers/llm/engine/app/mls_server.hpp
+
+      - name: Build MNN 3.6.2 static mls + llm_demo (aarch64)
+        run: |
+          cmake -S MNN -B build-aarch64 \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-unknown-linux-musl-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-unknown-linux-musl-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMNN_BUILD_SHARED_LIBS=OFF \
+            -DMNN_SEP_BUILD=OFF \
+            -DMNN_LOW_MEMORY=ON \
+            -DMNN_BUILD_LLM=ON \
+            -DMNN_SUPPORT_TRANSFORMER_FUSE=ON \
+            -DMNN_ARM82=OFF \
+            -DMNN_OPENCL=OFF -DMNN_VULKAN=OFF -DMNN_CUDA=OFF \
+            -DBUILD_MLS=ON -DMNN_LLM_BUILD_DEMO=ON \
+            -DCMAKE_CXX_FLAGS="-DCPPHTTPLIB_NO_EXCEPTIONS" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static -static-libstdc++ -static-libgcc" \
+            -DOPENSSL_INCLUDE_DIR=/opt/openssl-aarch64/include \
+            -DOPENSSL_LIBRARIES="/opt/openssl-aarch64/lib/libssl.a;/opt/openssl-aarch64/lib/libcrypto.a"
+          cmake --build build-aarch64 --target mls llm_demo -j4
+          test -f build-aarch64/mls && test -f build-aarch64/llm_demo
+          file build-aarch64/mls
+          file build-aarch64/llm_demo
+          ls -lh build-aarch64/mls build-aarch64/llm_demo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mnn-3.6.2-aarch64-static-mls-auth
+          path: |
+            build-aarch64/mls
+            build-aarch64/llm_demo
+          if-no-files-found: error
