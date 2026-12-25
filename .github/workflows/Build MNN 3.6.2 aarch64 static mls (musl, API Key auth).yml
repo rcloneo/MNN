@@ -100,6 +100,22 @@ jobs:
           // Agent clients (e.g. WorkBuddy) send ~65k-char system prompts + reminders
           // (~16k tokens => ~6 min prefill, >1 GB RSS). Keep only the real query.
           static const int kPromptTokenBudget = 384;
+          // env MNN_MLS_PROMPT_BUDGET: total prompt token budget (default 384, range 128..2048).
+          // Raise it (e.g. 512) when tool definitions must also fit in the same request.
+          static int GetMlsPromptBudgetTokens() {
+              const char* env = std::getenv("MNN_MLS_PROMPT_BUDGET");
+              if (env == nullptr || *env == '\0') {
+                  return kPromptTokenBudget;
+              }
+              char* end = nullptr;
+              long value = std::strtol(env, &end, 10);
+              if (end == env || *end != '\0' || value <= 0) {
+                  return kPromptTokenBudget;
+              }
+              if (value < 128) { value = 128; }
+              if (value > 2048) { value = 2048; }
+              return static_cast<int>(value);
+          }
 
           static int CountTokenUnits(const std::string& s) {
               int units = 0;
@@ -184,7 +200,7 @@ jobs:
               return s.substr(0, i);
           }
 
-          static json GuardPromptForDevice(const json& messages) {
+          static json GuardPromptForDevice(const json& messages, bool brevity_enabled = true) {
               if (!messages.is_array()) {
                   return messages;
               }
@@ -199,8 +215,9 @@ jobs:
                       last_user = static_cast<int>(i);
                   }
               }
-              const std::string brevity_hint = GetTrimmedPromptHint();
-              if (units <= kPromptTokenBudget * 4) {
+              const std::string brevity_hint = brevity_enabled ? GetTrimmedPromptHint() : std::string();
+              const int prompt_budget = GetMlsPromptBudgetTokens();
+              if (units <= prompt_budget * 4) {
                   if (brevity_hint.empty()) {
                       return messages;
                   }
@@ -220,7 +237,7 @@ jobs:
               }
 
               // Over budget: keep a small, high-value context instead of dropping everything.
-              // Quotas inside kPromptTokenBudget=384: template ~64, hint ~30, system <=64,
+              // Quotas inside prompt_budget (default 384): template ~64, hint ~30, system <=64,
               // recent history <=96, newest user query gets the remaining budget.
               const int kSystemBudgetTokens = 64;
               const int kHistoryBudgetTokens = 96;
@@ -229,7 +246,7 @@ jobs:
               const int kHintUnits = brevity_hint.empty()
                                          ? 0
                                          : CountTokenUnits(brevity_hint) + 4;
-              int content_budget_units = kPromptTokenBudget * 4 - kTemplateUnits - kHintUnits;
+              int content_budget_units = prompt_budget * 4 - kTemplateUnits - kHintUnits;
               if (content_budget_units < 128) { content_budget_units = 128; }
 
               std::string system_text;
@@ -247,8 +264,8 @@ jobs:
               if (!system_text.empty()) {
                   kept_system = HeadWithinBudget(system_text, kSystemBudgetTokens);
               }
-              int remaining_units = content_budget_units - CountTokenUnits(kept_system);
-              if (remaining_units < 4) { remaining_units = 4; }
+              int content_budget_after_system = content_budget_units - CountTokenUnits(kept_system);
+              if (content_budget_after_system < 128) { content_budget_after_system = 128; }
 
               int target_idx = last_user;
               std::string latest_role = "user";
@@ -269,16 +286,19 @@ jobs:
                       break;
                   }
               }
-              if (CountTokenUnits(user_text) > remaining_units) {
-                  user_text = TailWithinBudget(user_text, remaining_units / 4);
+              // Reserve the history quota before letting a long user message consume the
+              // whole budget; the query still gets at least ~128 tokens (512 units).
+              const int kHistoryCapUnits = kHistoryBudgetTokens * 4;
+              int user_cap_units = content_budget_after_system - kHistoryCapUnits;
+              if (user_cap_units < 512) { user_cap_units = 512; }
+              if (user_cap_units > content_budget_after_system) { user_cap_units = content_budget_after_system; }
+              if (CountTokenUnits(user_text) > user_cap_units) {
+                  user_text = TailWithinBudget(user_text, user_cap_units / 4);
               }
               int user_units = CountTokenUnits(user_text);
-              remaining_units -= user_units;
-              if (remaining_units < 0) { remaining_units = 0; }
-
-              int history_budget_units = remaining_units;
-              const int kHistoryCapUnits = kHistoryBudgetTokens * 4;
+              int history_budget_units = content_budget_after_system - user_units;
               if (history_budget_units > kHistoryCapUnits) { history_budget_units = kHistoryCapUnits; }
+              if (history_budget_units < 0) { history_budget_units = 0; }
               std::vector<json> history_rev;
               const int history_end = (target_idx >= 0) ? target_idx : static_cast<int>(messages.size());
               for (int i = history_end - 1;
@@ -660,6 +680,487 @@ jobs:
           '''
 
 
+          # --- P0 OpenAI tool-calling protocol (S905Y2, added 2026-12-25) ---
+          TOOLS_HELPER = r'''// --- P0 OpenAI tool-calling protocol (S905Y2) ---
+          // The device chat template expects tool definitions as a system block
+          // (<tools> ... </tools>) plus <tool_call>/<tool_response> text in messages.
+          // The server therefore:
+          //   1. turns request `tools` into that system block under its own token budget,
+          //   2. turns assistant `tool_calls` / null-content and content-part arrays into
+          //      the plain text the template renders,
+          //   3. parses model output back into OpenAI `tool_calls` with
+          //      finish_reason = "tool_calls" (non-stream and single-delta stream).
+          static int GetMlsToolsTokenBudget() {
+              const char* env = std::getenv("MNN_MLS_TOOLS_TOKEN_BUDGET");
+              if (env == nullptr || *env == '\0') {
+                  return 320;
+              }
+              char* end = nullptr;
+              long value = std::strtol(env, &end, 10);
+              if (end == env || *end != '\0' || value <= 0) {
+                  return 320;
+              }
+              if (value < 64) { value = 64; }
+              if (value > 1024) { value = 1024; }
+              return static_cast<int>(value);
+          }
+
+          static std::string TrimToolJsonText(const std::string& s) {
+              size_t a = 0;
+              size_t b = s.size();
+              while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) { ++a; }
+              while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) { --b; }
+              return s.substr(a, b - a);
+          }
+
+          static std::string BuildToolsSystemBlock(const json& tools, bool required) {
+              const int budget_units = GetMlsToolsTokenBudget() * 4;
+              const std::string head =
+                  "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                  "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+              const std::string suffix =
+                  "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+                  "<tool_call>\n"
+                  "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+                  "</tool_call>";
+              std::string body;
+              int used_units = CountTokenUnits(head) + CountTokenUnits(suffix) + (required ? 96 : 0);
+              int kept = 0;
+              for (size_t i = 0; i < tools.size(); ++i) {
+                  const std::string line = "\n" + tools[i].dump();
+                  const int line_units = CountTokenUnits(line);
+                  if (kept > 0 && used_units + line_units > budget_units) { break; }
+                  body += line;
+                  used_units += line_units;
+                  ++kept;
+              }
+              std::string block = head + body + suffix;
+              if (required) {
+                  block += "\n本轮必须调用一个工具：只输出 <tool_call> 标签，不要直接回答用户。";
+              }
+              return block;
+          }
+
+          static json InjectToolsIntoMessages(const json& messages, const json& tools, bool required) {
+              const std::string block = BuildToolsSystemBlock(tools, required);
+              json out = messages.is_array() ? messages : json::array();
+              bool merged = false;
+              if (!out.empty() && out[0].is_object() && out[0].contains("role") && out[0]["role"].is_string() &&
+                  out[0]["role"].get<std::string>() == "system" && out[0].contains("content") && out[0]["content"].is_string()) {
+                  std::string c = out[0]["content"].get<std::string>();
+                  if (!c.empty()) { c += "\n\n"; }
+                  c += block;
+                  out[0]["content"] = c;
+                  merged = true;
+              }
+              if (!merged) {
+                  json sys;
+                  sys["role"] = "system";
+                  sys["content"] = block;
+                  out.insert(out.begin(), sys);
+              }
+              return out;
+          }
+
+          struct MlsParsedToolCall {
+              std::string name;
+              json arguments;
+          };
+
+          static bool ParseToolCallObject(const json& obj, MlsParsedToolCall& out) {
+              if (!obj.is_object()) { return false; }
+              std::string name;
+              json args = json::object();
+              if (obj.contains("function") && obj["function"].is_object()) {
+                  const auto& fn = obj["function"];
+                  if (fn.contains("name") && fn["name"].is_string()) { name = fn["name"].get<std::string>(); }
+                  if (fn.contains("arguments")) { args = fn["arguments"]; }
+              } else {
+                  if (obj.contains("name") && obj["name"].is_string()) { name = obj["name"].get<std::string>(); }
+                  if (obj.contains("arguments")) { args = obj["arguments"]; }
+                  else if (obj.contains("parameters")) { args = obj["parameters"]; }
+              }
+              name = TrimToolJsonText(name);
+              if (name.empty()) { return false; }
+              if (args.is_string()) {
+                  const std::string raw = args.get<std::string>();
+                  const json parsed = json::parse(raw, nullptr, false);
+                  if (!parsed.is_discarded() && parsed.is_object()) {
+                      args = parsed;
+                  } else {
+                      json wrapped = json::object();
+                      wrapped["input"] = raw;
+                      args = wrapped;
+                  }
+              } else if (!args.is_object()) {
+                  json wrapped = json::object();
+                  wrapped["value"] = args;
+                  args = wrapped;
+              }
+              out.name = name;
+              out.arguments = args;
+              return true;
+          }
+
+          static bool TryParseToolJsonText(const std::string& raw, MlsParsedToolCall& out) {
+              const std::string t = TrimToolJsonText(raw);
+              if (t.empty()) { return false; }
+              json parsed = json::parse(t, nullptr, false);
+              if (parsed.is_discarded()) {
+                  const size_t lb = t.find('{');
+                  const size_t rb = t.rfind('}');
+                  if (lb == std::string::npos || rb == std::string::npos || rb <= lb) { return false; }
+                  parsed = json::parse(t.substr(lb, rb - lb + 1), nullptr, false);
+                  if (parsed.is_discarded()) { return false; }
+              }
+              if (parsed.is_array()) {
+                  for (size_t i = 0; i < parsed.size(); ++i) {
+                      if (ParseToolCallObject(parsed[i], out)) { return true; }
+                  }
+                  return false;
+              }
+              return ParseToolCallObject(parsed, out);
+          }
+
+          // Extract tool calls from a model answer. Returns true when at least one call
+          // was found; out_calls is then an OpenAI-style array and text_without holds the
+          // remaining non-tag text.
+          static bool ExtractToolCalls(const std::string& text, json& out_calls, std::string& text_without) {
+              out_calls = json::array();
+              text_without = text;
+              static std::atomic<int> s_call_seq{0};
+              const std::string open_tag = "<tool_call>";
+              const std::string close_tag = "</tool_call>";
+              std::string remaining;
+              size_t pos = 0;
+              bool found = false;
+              while (true) {
+                  const size_t s = text.find(open_tag, pos);
+                  if (s == std::string::npos) {
+                      remaining += text.substr(pos);
+                      break;
+                  }
+                  remaining += text.substr(pos, s - pos);
+                  const size_t body_start = s + open_tag.size();
+                  const size_t e = text.find(close_tag, body_start);
+                  std::string body;
+                  if (e == std::string::npos) {
+                      body = text.substr(body_start);
+                      pos = text.size();
+                  } else {
+                      body = text.substr(body_start, e - body_start);
+                      pos = e + close_tag.size();
+                  }
+                  MlsParsedToolCall call;
+                  if (TryParseToolJsonText(body, call)) {
+                      json tc;
+                      tc["id"] = "call_" + GetCurrentTimeAsString() + "_" + std::to_string(++s_call_seq);
+                      tc["type"] = "function";
+                      tc["function"] = {{"name", call.name}, {"arguments", call.arguments.dump()}};
+                      out_calls.push_back(tc);
+                      found = true;
+                  } else {
+                      remaining += text.substr(s, pos - s);
+                  }
+                  if (pos >= text.size()) { break; }
+              }
+              if (!found) {
+                  // Lenient fallback: bare JSON object / array with name + arguments.
+                  MlsParsedToolCall call;
+                  if (TryParseToolJsonText(text, call)) {
+                      json tc;
+                      tc["id"] = "call_" + GetCurrentTimeAsString() + "_" + std::to_string(++s_call_seq);
+                      tc["type"] = "function";
+                      tc["function"] = {{"name", call.name}, {"arguments", call.arguments.dump()}};
+                      out_calls.push_back(tc);
+                      found = true;
+                      remaining.clear();
+                  }
+              }
+              text_without = found ? TrimToolJsonText(remaining) : text;
+              return found;
+          }
+          // --- end P0 tool-calling protocol ---
+
+          '''
+
+          FROMJSON_NEW = r'''bool FromJson(const json& j, PromptItem& item) {
+            if (!j.is_object()) {
+              return false;
+            }
+            if (!j.contains("role") || !j["role"].is_string()) {
+              return false;
+            }
+            const std::string role = j["role"].get<std::string>();
+            std::string content;
+            bool has_content = false;
+            if (j.contains("content") && !j["content"].is_null()) {
+              has_content = true;
+              if (j["content"].is_string()) {
+                content = j["content"].get<std::string>();
+              } else if (j["content"].is_array()) {
+                for (const auto& part : j["content"]) {
+                  if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                    content += part["text"].get<std::string>();
+                  } else if (part.is_string()) {
+                    content += part.get<std::string>();
+                  }
+                }
+              } else {
+                return false;
+              }
+            }
+            const bool has_tool_calls = j.contains("tool_calls") && j["tool_calls"].is_array();
+            if (!has_content && !has_tool_calls) {
+              if (role == "assistant" || role == "tool") {
+                has_content = true;  // null / missing content on tool turns means empty text
+              } else {
+                return false;
+              }
+            }
+            if (role == "assistant" && has_tool_calls) {
+              for (const auto& tc : j["tool_calls"]) {
+                if (!tc.is_object()) { continue; }
+                std::string name;
+                std::string args_text = "{}";
+                if (tc.contains("function") && tc["function"].is_object()) {
+                  const auto& fn = tc["function"];
+                  if (fn.contains("name") && fn["name"].is_string()) { name = fn["name"].get<std::string>(); }
+                  if (fn.contains("arguments")) {
+                    if (fn["arguments"].is_string()) {
+                      args_text = fn["arguments"].get<std::string>();
+                    } else {
+                      args_text = fn["arguments"].dump();
+                    }
+                  }
+                }
+                if (name.empty()) { continue; }
+                if (!content.empty()) { content += "\n"; }
+                content += "<tool_call>\n{\"name\": \"" + name + "\", \"arguments\": " + args_text + "}\n</tool_call>";
+              }
+            }
+            item.first = role;
+            item.second = content;
+            return true;
+          }
+          '''
+
+          HANDLER_OLD = (
+              '      json messages = GuardPromptForDevice(request_json["messages"]);\n'
+              '      std::cout<<"received messages:"<<messages.dump(0)<<std::endl;\n'
+          )
+          HANDLER_NEW = r'''      // --- P0 tool calling: resolve tools, then guard and inject ---
+                bool tools_enabled = false;
+                bool tool_choice_required = false;
+                if (request_json.contains("tools") && request_json["tools"].is_array() && !request_json["tools"].empty()) {
+                    tools_enabled = true;
+                }
+                if (request_json.contains("tool_choice")) {
+                    const auto& tc = request_json["tool_choice"];
+                    if (tc.is_string()) {
+                        const std::string tcs = tc.get<std::string>();
+                        if (tcs == "none") {
+                            tools_enabled = false;
+                        } else if (tcs == "required") {
+                            tool_choice_required = true;
+                        }
+                    } else if (tc.is_object()) {
+                        tool_choice_required = true;
+                    }
+                }
+                json messages = GuardPromptForDevice(request_json["messages"], !tools_enabled);
+                if (tools_enabled) {
+                    messages = InjectToolsIntoMessages(messages, request_json["tools"], tool_choice_required);
+                }
+                std::cout<<"received messages:"<<messages.dump(0)<<std::endl;
+          '''
+
+          NEW_NONSTREAM = r'''          bool truncated = false;
+                    Answer(llm, messages, [&res, model, llm, &truncated, tools_enabled](const std::string& answer) {
+                        const auto* ctx = llm->getContext();
+                        int prompt_tokens = ctx ? ctx->prompt_len : 0;
+                        int completion_tokens = ctx ? static_cast<int>(ctx->output_tokens.size()) : 0;
+                        std::string content = answer;
+                        json tool_calls = json::array();
+                        if (tools_enabled) {
+                            std::string text_without;
+                            if (ExtractToolCalls(answer, tool_calls, text_without)) {
+                                content = text_without;
+                            }
+                        }
+                        json msg = json::object();
+                        msg["role"] = "assistant";
+                        msg["content"] = content;
+                        if (!tool_calls.empty()) {
+                            msg["tool_calls"] = tool_calls;
+                        }
+                        std::string finish_reason = "stop";
+                        if (!tool_calls.empty()) {
+                            finish_reason = "tool_calls";
+                        } else if (truncated) {
+                            finish_reason = "length";
+                        }
+                        json response_json = {
+                        {"id", "chatcmpl" + GetCurrentTimeAsString()},
+                        {"object", "chat.completion"},
+                        {"created",  static_cast<int>(time(nullptr))},
+                        {"model", model},
+                        {
+                          "choices", json::array({
+                            {
+                              {"index", 0},
+                              {"message", msg},
+                              {"finish_reason", finish_reason}
+                            }
+                          })
+                        },
+                        {
+                          "usage", {
+                            {"prompt_tokens", prompt_tokens},
+                            {"completion_tokens", completion_tokens},
+                            {"total_tokens", prompt_tokens + completion_tokens}
+                          }
+                        }
+                      };
+                      res.set_content(response_json.dump(), "application/json");
+                    }, &truncated, new_tokens_limit);
+                    return;
+                }
+          '''
+
+          NEW_STREAMING = r'''      res.set_chunked_content_provider(
+                      "text/event-stream",
+                      [llm, messages, model, new_tokens_limit, inflight_slot, tools_enabled, this](size_t /*offset*/, httplib::DataSink &sink) {
+                          bool truncated = false;
+                          auto write_sse = [&](const json& delta, const std::string& finish_reason) {
+                              json sse_json = {
+                                  {"id",       "chatcmpl-" + GetCurrentTimeAsString()},
+                                  {"object",   "chat.completion.chunk"},
+                                  {"created",  static_cast<int>(std::time(nullptr))},
+                                  {"model",    model},
+                                  {"choices",  json::array({
+                                      {
+                                          {"delta", delta},
+                                          {"index", 0},
+                                          {"finish_reason", finish_reason}
+                                      }
+                                  })}
+                              };
+                              std::string chunk_str = "data: " + sse_json.dump() + "\n\n";
+                              sink.os.write(chunk_str.c_str(), chunk_str.size());
+                              sink.os.flush();
+                          };
+                          if (tools_enabled) {
+                              // Buffer tool-enabled replies so <tool_call> text can be turned
+                              // into structured deltas instead of leaking as content.
+                              std::string buffered;
+                              auto tool_sse_cb = [&](const std::string &partial_text, bool end) {
+                                  buffered += partial_text;
+                                  if (!end) { return; }
+                                  json tool_calls = json::array();
+                                  std::string text_without;
+                                  if (ExtractToolCalls(buffered, tool_calls, text_without)) {
+                                      json delta_calls = json::array();
+                                      for (size_t i = 0; i < tool_calls.size(); ++i) {
+                                          json d = tool_calls[i];
+                                          d["index"] = static_cast<int>(i);
+                                          delta_calls.push_back(d);
+                                      }
+                                      json delta = json::object();
+                                      delta["role"] = "assistant";
+                                      delta["content"] = "";
+                                      delta["tool_calls"] = delta_calls;
+                                      write_sse(delta, "");
+                                      write_sse(json::object(), "tool_calls");
+                                  } else {
+                                      const std::string text = StripBrevityEcho(buffered);
+                                      if (!text.empty()) {
+                                          json delta = json::object();
+                                          delta["content"] = text;
+                                          write_sse(delta, "");
+                                      }
+                                      write_sse(json::object(), truncated ? "length" : "stop");
+                                  }
+                              };
+                              AnswerStreaming(llm, messages, tool_sse_cb, &truncated, new_tokens_limit);
+                          } else {
+                              auto sse_callback = [&, this](const std::string &partial_text, bool end) {
+                                  std::string finish_reason = end ? (truncated ? "length" : "stop") : "";
+                                  json sse_json = {
+                                      {"id",       "chatcmpl-" + GetCurrentTimeAsString()},
+                                      {"object",   "chat.completion.chunk"},
+                                      {"created",  static_cast<int>(std::time(nullptr))},
+                                      {"model",    model},
+                                      {"choices",  json::array({
+                                          {
+                                              {"delta", {{"content", partial_text}}},
+                                              {"index", 0},
+                                              {"finish_reason", finish_reason}
+                                          }
+                                      })}
+                                  };
+                                  std::string chunk_str = "data: " + sse_json.dump() + "\n\n";
+                                  sink.os.write(chunk_str.c_str(), chunk_str.size());
+                                  sink.os.flush();
+                              };
+                              AnswerStreaming(llm, messages, sse_callback, &truncated, new_tokens_limit);
+                          }
+                          std::string done_str = "data: [DONE]\n\n";
+                          sink.os.write(done_str.c_str(), done_str.size());
+                          sink.os.flush();
+                          sink.done();
+                          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                          return false;
+                      }
+                  );
+          '''
+
+
+          def _replace_region(text: str, start: str, end: str, new: str, label: str) -> str:
+              i = text.find(start)
+              if i < 0 or text.find(start, i + 1) >= 0:
+                  raise SystemExit(f"TOOLS PATCH [{label}]: start anchor count != 1")
+              j = text.find(end, i)
+              if j < 0:
+                  raise SystemExit(f"TOOLS PATCH [{label}]: end anchor not found")
+              return text[:i] + new + text[j + len(end):]
+
+
+          def ApplyToolsPatch(text: str) -> str:
+              # helper functions, inserted right before FromJson
+              text = replace_once(
+                  text,
+                  'bool FromJson(const json& j, PromptItem& item) {',
+                  TOOLS_HELPER + 'bool FromJson(const json& j, PromptItem& item) {',
+                  "tools-helper",
+              )
+              # tolerant FromJson (content null / content parts / tool_calls history)
+              old_fromjson_start = 'bool FromJson(const json& j, PromptItem& item) {'
+              old_fromjson_end = '  return true;\n}\n\nstd::string trimLeadingWhitespace'
+              i = text.index(old_fromjson_start)
+              j = text.index(old_fromjson_end, i)
+              text = text[:i] + FROMJSON_NEW + '\nstd::string trimLeadingWhitespace' + text[j + len(old_fromjson_end):]
+              # handler: tool resolution + injection
+              text = replace_once(text, HANDLER_OLD, HANDLER_NEW, "tools-handler")
+              # non-stream response
+              nonstream_start = '          bool truncated = false;\n          Answer(llm, messages, [&res, model, llm, &truncated](const std::string& answer) {\n'
+              nonstream_end = '          }, &truncated, new_tokens_limit);\n          return;\n      }\n'
+              text = _replace_region(text, nonstream_start, nonstream_end, NEW_NONSTREAM, "nonstream")
+              # streaming response
+              stream_start = '      res.set_chunked_content_provider(\n            "text/event-stream",\n'
+              stream_end = '        );\n'
+              after_stream = '    };\n    // OpenAI-compatible /v1 aliases'
+              k = text.find(after_stream)
+              if k < 0:
+                  raise SystemExit("TOOLS PATCH [stream]: closing marker not found")
+              head = text[:k]
+              s = head.find(stream_start)
+              if s < 0 or head.find(stream_start, s + 1) >= 0:
+                  raise SystemExit("TOOLS PATCH [stream]: start anchor count != 1")
+              text = head[:s] + NEW_STREAMING + text[k:]
+              return text
+          # --- end P0 tool-calling protocol block ---
+
           def replace_once(text: str, old: str, new: str, label: str) -> str:
               count = text.count(old)
               if count != 1:
@@ -999,6 +1500,8 @@ jobs:
                   '                AnswerStreaming(llm, messages, sse_callback, &truncated, new_tokens_limit);',
                   "stream-answer-call",
               )
+
+              text = ApplyToolsPatch(text)
 
               path.write_text(text, encoding="utf-8")
               print(f"patched: {path}")
