@@ -70,14 +70,15 @@ jobs:
             -DOPENSSL_INCLUDE_DIR=/opt/openssl-aarch64/include \
             -DOPENSSL_LIBRARIES="/opt/openssl-aarch64/lib/libssl.a;/opt/openssl-aarch64/lib/libcrypto.a"
           cmake --build build-aarch64 --target mls llm_demo -j4
-          file build-aarch64/transformers/llm/engine/mls
-          file build-aarch64/transformers/llm/engine/llm_demo
-          ls -lh build-aarch64/transformers/llm/engine/mls build-aarch64/transformers/llm/engine/llm_demo
+          test -f build-aarch64/mls && test -f build-aarch64/llm_demo
+          file build-aarch64/mls
+          file build-aarch64/llm_demo
+          ls -lh build-aarch64/mls build-aarch64/llm_demo
 
       - uses: actions/upload-artifact@v4
         with:
           name: mnn-3.6.2-aarch64-static-mls
           path: |
-            build-aarch64/transformers/llm/engine/mls
-            build-aarch64/transformers/llm/engine/llm_demo
+            build-aarch64/mls
+            build-aarch64/llm_demo
           if-no-files-found: error
