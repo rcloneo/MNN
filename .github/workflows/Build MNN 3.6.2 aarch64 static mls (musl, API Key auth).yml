@@ -737,19 +737,45 @@ jobs:
               return out;
           }
 
-          static std::string ExtractLatestUserText(const json& messages) {
-              if (!messages.is_array()) { return std::string(); }
+          // True for user turns that only carry client-side reminders (for example the
+          // "Model error retry: Tool Not Found" notice WorkBuddy injects after a bad
+          // tool call) and contain no actual <user_query>. Such turns must never replace
+          // the real user query when building the prompt or scoring tools.
+          static bool IsMetaUserTurn(const json& m) {
+              if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) { return false; }
+              if (m["role"].get<std::string>() != "user") { return false; }
+              if (!m.contains("content") || !m["content"].is_string()) { return false; }
+              const std::string c = TrimToolJsonText(m["content"].get<std::string>());
+              if (c.empty()) { return true; }
+              if (c.find("<user_query>") != std::string::npos) { return false; }
+              return c.compare(0, 16, "<system-reminder") == 0;
+          }
+
+          // Newest real user turn: skip meta reminder turns and return the latest user
+          // message that either carries <user_query> or is plain query text.
+          static int FindEffectiveUserIndex(const json& messages) {
+              if (!messages.is_array()) { return -1; }
               for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
                   const auto& m = messages[i];
                   if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) { continue; }
-                  if (!m.contains("content") || !m["content"].is_string()) { continue; }
                   if (m["role"].get<std::string>() != "user") { continue; }
-                  const std::string raw = m["content"].get<std::string>();
-                  std::string q = ExtractUserQueryBlocks(raw);
-                  if (q.empty()) { q = raw; }
-                  return q;
+                  if (!m.contains("content") || !m["content"].is_string()) { continue; }
+                  const std::string c = m["content"].get<std::string>();
+                  if (c.empty()) { continue; }
+                  if (IsMetaUserTurn(m)) { continue; }
+                  return i;
               }
-              return std::string();
+              return -1;
+          }
+
+          static std::string ExtractLatestUserText(const json& messages) {
+              if (!messages.is_array()) { return std::string(); }
+              const int idx = FindEffectiveUserIndex(messages);
+              if (idx < 0) { return std::string(); }
+              const std::string raw = messages[idx]["content"].get<std::string>();
+              std::string q = ExtractUserQueryBlocks(raw);
+              if (q.empty()) { q = raw; }
+              return q;
           }
 
           // Split an ASCII identifier (tool name) into lowercase tokens of length >= 3.
@@ -835,6 +861,17 @@ jobs:
               }
               for (size_t i = 0; i < cjk_probes.size(); ++i) {
                   if (desc.find(cjk_probes[i]) != std::string::npos) { score += 4; ++desc_hits; }
+              }
+              // Cross-language intent hints: Chinese asks such as "在线设备" / "系统状态"
+              // map to English tool names (online_users / system_status).
+              static const char* const kSyn[][2] = {
+                  {"在线", "online"}, {"设备", "device"}, {"日志", "log"}, {"状态", "status"},
+                  {"重启", "reboot"}, {"配置", "config"}, {"流量", "traffic"}, {"用户", "user"},
+                  {"系统", "system"}, {"历史", "history"}, {"帮助", "help"}, {"列表", "list"},
+                  {"连接", "connect"}, {"安装", "install"}, {"插件", "plugin"}, {"搜索", "search"}
+              };
+              for (size_t i = 0; i < sizeof(kSyn) / sizeof(kSyn[0]); ++i) {
+                  if (q.find(kSyn[i][0]) != std::string::npos && lname.find(kSyn[i][1]) != std::string::npos) { score += 8; }
               }
               if (desc_hits > 0) { score += 2; }
               // 4) built-in WorkBuddy meta tools (files, skills, plugins...) should not win
@@ -1066,7 +1103,11 @@ jobs:
                       units += CountTokenUnits(m["content"].get<std::string>());
                   }
               }
-              if (units <= prompt_budget * 4) { return messages; }
+              bool has_meta_user = false;
+              for (size_t i = 0; i < messages.size(); ++i) {
+                  if (IsMetaUserTurn(messages[i])) { has_meta_user = true; break; }
+              }
+              if (units <= prompt_budget * 4 && !has_meta_user) { return messages; }
 
               const int kTemplateUnits = 256;
               const int kSystemBudgetTokens = 48;
@@ -1090,16 +1131,7 @@ jobs:
               int budget_units = prompt_budget * 4 - kTemplateUnits - CountTokenUnits(kept_system);
               if (budget_units < 256) { budget_units = 256; }
 
-              int last_user = -1;
-              for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
-                  const auto& m = messages[i];
-                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
-                      !m.contains("content") || !m["content"].is_string()) { continue; }
-                  if (m["role"].get<std::string>() == "user" && !m["content"].get<std::string>().empty()) {
-                      last_user = i;
-                      break;
-                  }
-              }
+              const int last_user = FindEffectiveUserIndex(messages);
 
               json out = json::array();
               if (!kept_system.empty()) {
@@ -1136,7 +1168,13 @@ jobs:
                       !m.contains("content") || !m["content"].is_string()) { continue; }
                   const std::string role = m["role"].get<std::string>();
                   if (role != "assistant" && role != "tool" && role != "user") { continue; }
+                  if (role == "user" && IsMetaUserTurn(m)) { continue; }
                   std::string c = m["content"].get<std::string>();
+                  // Client-synthesized tool errors from a previous bad call only add noise
+                  // for a 0.3B model on the recovery turn; the real query is enough.
+                  if (role == "assistant" &&
+                      (c.find("does not exist in the current tool set") != std::string::npos ||
+                       c.find("not found in agent cli") != std::string::npos)) { continue; }
                   if (role == "user") {
                       const std::string q = ExtractUserQueryBlocks(c);
                       if (!q.empty()) { c = q; }
@@ -1452,8 +1490,41 @@ jobs:
               return match;
           }
 
-          static void NormalizeToolCalls(json& calls, const json& tools) {
+          // When the 0.3B model writes a human phrase (the user query, or a title such as
+          // "ikuai路由器") as the function name, adopt the tool that clearly dominates
+          // for the real user query. Requires a strong, unambiguous lead so that a
+          // genuinely unrelated request is not rewritten into some random tool.
+          static const json* PickDominantToolForQuery(const json& tools, const std::string& query) {
+              if (!tools.is_array() || query.empty()) { return nullptr; }
+              std::vector<std::string> cjk_probes;
+              std::vector<std::string> ascii_probes;
+              CollectQueryProbes(query, cjk_probes, ascii_probes);
+              int best = 0;
+              int second = 0;
+              const json* best_fn = nullptr;
+              for (size_t i = 0; i < tools.size(); ++i) {
+                  const json& t = tools[i];
+                  if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) { continue; }
+                  const int s = ScoreToolForQuery(t, query, cjk_probes, ascii_probes);
+                  if (s > best) {
+                      second = best;
+                      best = s;
+                      best_fn = &t["function"];
+                  } else if (s > second) {
+                      second = s;
+                  }
+              }
+              if (best_fn == nullptr || best < 20 || best - second < 8) { return nullptr; }
+              return best_fn;
+          }
+
+          static void NormalizeToolCalls(json& calls, const json& tools, const std::string& query) {
               if (!calls.is_array() || !tools.is_array()) { return; }
+              const json* dominant_fn = PickDominantToolForQuery(tools, query);
+              std::string dominant_name;
+              if (dominant_fn != nullptr && dominant_fn->contains("name") && (*dominant_fn)["name"].is_string()) {
+                  dominant_name = (*dominant_fn)["name"].get<std::string>();
+              }
               for (size_t i = 0; i < calls.size(); ++i) {
                   json& call = calls[i];
                   if (!call.is_object() || !call.contains("function") || !call["function"].is_object()) { continue; }
@@ -1461,6 +1532,11 @@ jobs:
                   if (!fn.contains("name") || !fn["name"].is_string()) { continue; }
                   std::string name = fn["name"].get<std::string>();
                   const json* def = ResolveToolFunction(tools, name);
+                  if (def == nullptr && !dominant_name.empty()) {
+                      // Hallucinated / paraphrased function name: adopt the dominant tool.
+                      name = dominant_name;
+                      def = ResolveToolFunction(tools, name);
+                  }
                   fn["name"] = name;
                   if (def == nullptr) { continue; }
                   if (!def->contains("parameters") || !(*def)["parameters"].is_object()) { continue; }
@@ -1567,6 +1643,8 @@ jobs:
                 if (tools_enabled) {
                     tools_for_request = request_json["tools"];
                 }
+                const std::string tool_query = tools_enabled
+                    ? ExtractLatestUserText(request_json["messages"]) : std::string();
                 json messages = tools_enabled
                     ? GuardToolsPromptForDevice(request_json["messages"])
                     : GuardPromptForDevice(request_json["messages"], true);
@@ -1577,7 +1655,7 @@ jobs:
           '''
 
           NEW_NONSTREAM = r'''          bool truncated = false;
-                    Answer(llm, messages, [&res, model, llm, &truncated, tools_enabled, tools_for_request](const std::string& answer) {
+                    Answer(llm, messages, [&res, model, llm, &truncated, tools_enabled, tools_for_request, tool_query](const std::string& answer) {
                         const auto* ctx = llm->getContext();
                         int prompt_tokens = ctx ? ctx->prompt_len : 0;
                         int completion_tokens = ctx ? static_cast<int>(ctx->output_tokens.size()) : 0;
@@ -1586,7 +1664,7 @@ jobs:
                         if (tools_enabled) {
                             std::string text_without;
                             if (ExtractToolCalls(answer, tool_calls, text_without)) {
-                                NormalizeToolCalls(tool_calls, tools_for_request);
+                                NormalizeToolCalls(tool_calls, tools_for_request, tool_query);
                                 content = text_without;
                             }
                         }
@@ -1632,7 +1710,7 @@ jobs:
 
           NEW_STREAMING = r'''      res.set_chunked_content_provider(
                       "text/event-stream",
-                      [llm, messages, model, new_tokens_limit, inflight_slot, tools_enabled, tools_for_request, this](size_t /*offset*/, httplib::DataSink &sink) {
+                      [llm, messages, model, new_tokens_limit, inflight_slot, tools_enabled, tools_for_request, tool_query, this](size_t /*offset*/, httplib::DataSink &sink) {
                           bool truncated = false;
                           auto write_sse = [&](const json& delta, const std::string& finish_reason) {
                               json sse_json = {
@@ -1662,7 +1740,7 @@ jobs:
                                   json tool_calls = json::array();
                                   std::string text_without;
                                   if (ExtractToolCalls(buffered, tool_calls, text_without)) {
-                                      NormalizeToolCalls(tool_calls, tools_for_request);
+                                      NormalizeToolCalls(tool_calls, tools_for_request, tool_query);
                                       json delta_calls = json::array();
                                       for (size_t i = 0; i < tool_calls.size(); ++i) {
                                           json d = tool_calls[i];
