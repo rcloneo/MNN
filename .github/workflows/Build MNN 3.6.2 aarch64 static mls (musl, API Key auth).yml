@@ -151,13 +151,16 @@ jobs:
           // Appended to the newest user message on every request by default: a 0.3B
           // model tends to enumerate endlessly and gets cut by max_new_tokens, which clients
           // surface as a half-finished answer. Asking for brevity makes it emit <eop> early.
-          // Env MNN_MLS_BREVITY_HINT: unset => built-in hint; empty => disabled; other => custom.
+          // Tuned on S905Y2 (A/B over 5 prompts at 150 chars: 29-57 completion tokens,
+          // 1.5-6 s, finish_reason=stop). Default raised to 256 chars for fuller answers;
+          // keep it structural-format agnostic so list/multi-part asks still comply.
+          // Env MNN_MLS_BREVITY_HINT: unset => built-in; empty => disabled; other => custom.
           static std::string GetTrimmedPromptHint() {
               const char* env = std::getenv("MNN_MLS_BREVITY_HINT");
               if (env != nullptr) {
                   return std::string(env);
               }
-              return std::string("（请用简洁的要点回答，总长度控制在 200 字以内，不要长篇展开。）");
+              return std::string("请简短回答，不超过 256 字：直接说明结论和主要理由，说完就结束。");
           }
 
           static json GuardPromptForDevice(const json& messages) {
