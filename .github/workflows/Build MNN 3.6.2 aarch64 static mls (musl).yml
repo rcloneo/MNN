@@ -190,6 +190,12 @@ jobs:
           )
           text = replace_once(
               text,
+              '    });\n    // Start the server on port',
+              '    };\n    // Start the server on port',
+              "chat-handler-close",
+          )
+          text = replace_once(
+              text,
               '    // Start the server on port',
               V1_ROUTES + '    // Start the server on port',
               "v1-routes",
