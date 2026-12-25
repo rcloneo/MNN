@@ -681,24 +681,31 @@ jobs:
 
 
           # --- P0 OpenAI tool-calling protocol (S905Y2, added 2026-12-25) ---
-          TOOLS_HELPER = r'''// --- P0 OpenAI tool-calling protocol (S905Y2) ---
+          TOOLS_HELPER = r'''// --- P1 OpenAI tool-calling protocol (S905Y2) ---
           // The device chat template expects tool definitions as a system block
           // (<tools> ... </tools>) plus <tool_call>/<tool_response> text in messages.
-          // The server therefore:
-          //   1. turns request `tools` into that system block under its own token budget,
-          //   2. turns assistant `tool_calls` / null-content and content-part arrays into
+          // A 0.3B model cannot read 40+ full JSON tool schemas inside the device token
+          // budget, so the server:
+          //   1. ranks request `tools` by lexical overlap with the newest user query and
+          //      renders the top matches in a compact one-line format under its own
+          //      token budget (env MNN_MLS_TOOLS_TOKEN_BUDGET, default 448),
+          //   2. keeps the newest user query and any trailing tool/assistant messages
+          //      inside the prompt budget (GuardToolsPromptForDevice),
+          //   3. turns assistant `tool_calls` / null-content and content-part arrays into
           //      the plain text the template renders,
-          //   3. parses model output back into OpenAI `tool_calls` with
-          //      finish_reason = "tool_calls" (non-stream and single-delta stream).
+          //   4. parses model output back into OpenAI `tool_calls` with
+          //      finish_reason = "tool_calls" (non-stream and single-delta stream),
+          //      repair-prone names and argument objects against the request schema
+          //      (drop unknown keys, reject wrong types, map name typos).
           static int GetMlsToolsTokenBudget() {
               const char* env = std::getenv("MNN_MLS_TOOLS_TOKEN_BUDGET");
               if (env == nullptr || *env == '\0') {
-                  return 320;
+                  return 480;
               }
               char* end = nullptr;
               long value = std::strtol(env, &end, 10);
               if (end == env || *end != '\0' || value <= 0) {
-                  return 320;
+                  return 480;
               }
               if (value < 64) { value = 64; }
               if (value > 1024) { value = 1024; }
@@ -713,7 +720,190 @@ jobs:
               return s.substr(a, b - a);
           }
 
-          static std::string BuildToolsSystemBlock(const json& tools, bool required) {
+          static std::string LowerAsciiCopy(std::string s) {
+              for (size_t i = 0; i < s.size(); ++i) {
+                  if (s[i] >= 'A' && s[i] <= 'Z') { s[i] = static_cast<char>(s[i] - 'A' + 'a'); }
+              }
+              return s;
+          }
+
+          static std::string NormalizeToolKey(const std::string& s) {
+              std::string out;
+              for (size_t i = 0; i < s.size(); ++i) {
+                  const char c = s[i];
+                  if (c >= 'A' && c <= 'Z') { out += static_cast<char>(c - 'A' + 'a'); }
+                  else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { out += c; }
+              }
+              return out;
+          }
+
+          static std::string ExtractLatestUserText(const json& messages) {
+              if (!messages.is_array()) { return std::string(); }
+              for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
+                  const auto& m = messages[i];
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) { continue; }
+                  if (!m.contains("content") || !m["content"].is_string()) { continue; }
+                  if (m["role"].get<std::string>() != "user") { continue; }
+                  const std::string raw = m["content"].get<std::string>();
+                  std::string q = ExtractUserQueryBlocks(raw);
+                  if (q.empty()) { q = raw; }
+                  return q;
+              }
+              return std::string();
+          }
+
+          // Split an ASCII identifier (tool name) into lowercase tokens of length >= 3.
+          static void CollectNameTokens(const std::string& name, std::vector<std::string>& out) {
+              std::string cur;
+              for (size_t i = 0; i <= name.size(); ++i) {
+                  const char c = (i < name.size()) ? name[i] : '_';
+                  const bool sep = !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'));
+                  if (sep) {
+                      if (cur.size() >= 3) { out.push_back(LowerAsciiCopy(cur)); }
+                      cur.clear();
+                  } else {
+                      cur += c;
+                  }
+              }
+          }
+
+          // Unique CJK bigrams and ASCII words from the user query, used as lexical probes.
+          static void CollectQueryProbes(const std::string& query, std::vector<std::string>& cjk, std::vector<std::string>& ascii) {
+              const std::string q = LowerAsciiCopy(query);
+              std::string cur_ascii;
+              std::vector<std::string> cjk_chars;
+              for (size_t i = 0; i < q.size(); ) {
+                  const unsigned char c = static_cast<unsigned char>(q[i]);
+                  if (c < 0x80) {
+                      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { cur_ascii += static_cast<char>(c); }
+                      else { if (cur_ascii.size() >= 3) { ascii.push_back(cur_ascii); } cur_ascii.clear(); }
+                      i += 1;
+                  } else {
+                      if (cur_ascii.size() >= 3) { ascii.push_back(cur_ascii); }
+                      cur_ascii.clear();
+                      size_t len = 1;
+                      if (c >= 0xF0) { len = 4; } else if (c >= 0xE0) { len = 3; } else if (c >= 0xC0) { len = 2; }
+                      if (i + len <= q.size()) { cjk_chars.push_back(q.substr(i, len)); }
+                      i += len;
+                  }
+              }
+              if (cur_ascii.size() >= 3) { ascii.push_back(cur_ascii); }
+              for (size_t i = 0; i + 1 < cjk_chars.size(); ++i) {
+                  cjk.push_back(cjk_chars[i] + cjk_chars[i + 1]);
+              }
+              // dedupe
+              std::sort(ascii.begin(), ascii.end());
+              ascii.erase(std::unique(ascii.begin(), ascii.end()), ascii.end());
+              std::sort(cjk.begin(), cjk.end());
+              cjk.erase(std::unique(cjk.begin(), cjk.end()), cjk.end());
+          }
+
+          static int ScoreToolForQuery(const json& tool, const std::string& query,
+                                       const std::vector<std::string>& cjk_probes,
+                                       const std::vector<std::string>& ascii_probes) {
+              if (!tool.is_object()) { return 0; }
+              const json* fn = &tool;
+              if (tool.contains("function") && tool["function"].is_object()) { fn = &tool["function"]; }
+              std::string name;
+              std::string desc;
+              if (fn->contains("name") && (*fn)["name"].is_string()) { name = (*fn)["name"].get<std::string>(); }
+              if (fn->contains("description") && (*fn)["description"].is_string()) { desc = LowerAsciiCopy((*fn)["description"].get<std::string>()); }
+              const std::string q = LowerAsciiCopy(query);
+              const std::string lname = LowerAsciiCopy(name);
+              int score = 0;
+              // 1) name tokens appearing in the query (e.g. "ikuai", "online", "weather")
+              std::vector<std::string> tokens;
+              CollectNameTokens(name, tokens);
+              int token_hits = 0;
+              for (size_t i = 0; i < tokens.size(); ++i) {
+                  if (q.find(tokens[i]) != std::string::npos) {
+                      score += 12;
+                      ++token_hits;
+                  }
+              }
+              if (token_hits > 1) { score += 6; }
+              // 2) full short name (after last "__") or name with underscores replaced by
+              //    spaces/hyphens present in the query
+              std::string short_name = lname;
+              const size_t sep = lname.rfind("__");
+              if (sep != std::string::npos) { short_name = lname.substr(sep + 2); }
+              if (short_name.size() >= 5 && q.find(short_name) != std::string::npos) { score += 20; }
+              // 3) query probes hitting the description
+              int desc_hits = 0;
+              for (size_t i = 0; i < ascii_probes.size(); ++i) {
+                  if (lname.find(ascii_probes[i]) != std::string::npos || desc.find(ascii_probes[i]) != std::string::npos) { score += 8; ++desc_hits; }
+              }
+              for (size_t i = 0; i < cjk_probes.size(); ++i) {
+                  if (desc.find(cjk_probes[i]) != std::string::npos) { score += 4; ++desc_hits; }
+              }
+              if (desc_hits > 0) { score += 2; }
+              // 4) built-in WorkBuddy meta tools (files, skills, plugins...) should not win
+              //    over a connector tool that actually matched the query.
+              if (score > 0 && (short_name == "connect_cloud_service" || short_name == "connect_open_platform" ||
+                                short_name == "search_plugins" || short_name == "list_installed_plugins" ||
+                                short_name == "search_and_install_skills" || short_name == "skill_management")) {
+                  score = score / 2;
+              }
+              return score;
+          }
+
+          // Compact but standard-shaped tool JSON (matches the template's own
+          // "<tool> | tojson" format): keep name, shortened description and parameter
+          // names/types/required only, dropping verbose schema extras.
+          static std::string BuildCompactToolJson(const json& tool) {
+              if (!tool.is_object()) { return std::string(); }
+              const json* fn = &tool;
+              if (tool.contains("function") && tool["function"].is_object()) { fn = &tool["function"]; }
+              std::string name;
+              if (fn->contains("name") && (*fn)["name"].is_string()) { name = (*fn)["name"].get<std::string>(); }
+              if (name.empty()) { return std::string(); }
+              std::string desc;
+              if (fn->contains("description") && (*fn)["description"].is_string()) {
+                  desc = (*fn)["description"].get<std::string>();
+                  for (size_t i = 0; i < desc.size(); ++i) {
+                      if (desc[i] == '\r' || desc[i] == '\n' || desc[i] == '\t') { desc[i] = ' '; }
+                  }
+                  desc = TrimToolJsonText(desc);
+              }
+              const std::string full_desc = desc;
+              desc = HeadWithinBudget(desc, 26);
+              if (desc.size() < full_desc.size() && !desc.empty()) { desc += "…"; }
+              json params = json::object();
+              params["type"] = "object";
+              json props = json::object();
+              if (fn->contains("parameters") && (*fn)["parameters"].is_object()) {
+                  const auto& p = (*fn)["parameters"];
+                  if (p.contains("properties") && p["properties"].is_object()) {
+                      for (auto it = p["properties"].begin(); it != p["properties"].end(); ++it) {
+                          json prop = json::object();
+                          if (it.value().is_object() && it.value().contains("type") && it.value()["type"].is_string()) {
+                              prop["type"] = it.value()["type"].get<std::string>();
+                          }
+                          if (it.value().is_object() && it.value().contains("items") && it.value()["items"].is_object() &&
+                              it.value()["items"].contains("type") && it.value()["items"]["type"].is_string()) {
+                              json items = json::object();
+                              items["type"] = it.value()["items"]["type"].get<std::string>();
+                              prop["items"] = items;
+                          }
+                          props[it.key()] = prop;
+                      }
+                  }
+                  if (p.contains("required") && p["required"].is_array() && !p["required"].empty()) {
+                      params["required"] = p["required"];
+                  }
+              }
+              params["properties"] = props;
+              json cfn = json::object();
+              cfn["name"] = name;
+              cfn["description"] = desc;
+              cfn["parameters"] = params;
+              json c = json::object();
+              c["type"] = "function";
+              c["function"] = cfn;
+              return c.dump();
+          }
+
+          static std::string BuildToolsSystemBlock(const json& tools, bool required, const std::string& query) {
               const int budget_units = GetMlsToolsTokenBudget() * 4;
               const std::string head =
                   "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
@@ -722,12 +912,35 @@ jobs:
                   "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
                   "<tool_call>\n"
                   "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
-                  "</tool_call>";
+                  "</tool_call>\n"
+                  "只输出一个与用户需求最匹配的工具调用；没有参数时 arguments 写 {}；不要编造数据。";
+              // Rank tools by relevance to the newest user query, keep request order on ties.
+              std::vector<std::string> cjk_probes;
+              std::vector<std::string> ascii_probes;
+              if (!query.empty()) { CollectQueryProbes(query, cjk_probes, ascii_probes); }
+              std::vector<size_t> order;
+              for (size_t i = 0; i < tools.size(); ++i) { order.push_back(i); }
+              std::vector<int> scores(tools.size(), 0);
+              bool has_positive_match = false;
+              if (!query.empty()) {
+                  for (size_t i = 0; i < tools.size(); ++i) {
+                      scores[i] = ScoreToolForQuery(tools[i], query, cjk_probes, ascii_probes);
+                      if (scores[i] > 0) { has_positive_match = true; }
+                  }
+                  std::stable_sort(order.begin(), order.end(), [&scores](size_t a, size_t b) {
+                      return scores[a] > scores[b];
+                  });
+              }
               std::string body;
               int used_units = CountTokenUnits(head) + CountTokenUnits(suffix) + (required ? 96 : 0);
               int kept = 0;
-              for (size_t i = 0; i < tools.size(); ++i) {
-                  const std::string line = "\n" + tools[i].dump();
+              const int kMaxToolsInBlock = 12;
+              for (size_t k = 0; k < order.size() && kept < kMaxToolsInBlock; ++k) {
+                  // When at least one tool matched the query, expose only matching tools:
+                  // padding the block with unrelated built-ins confuses a 0.3B model.
+                  if (has_positive_match && scores[order[k]] <= 0) { break; }
+                  const std::string line = "\n" + BuildCompactToolJson(tools[order[k]]);
+                  if (line.size() <= 1) { continue; }
                   const int line_units = CountTokenUnits(line);
                   if (kept > 0 && used_units + line_units > budget_units) { break; }
                   body += line;
@@ -741,9 +954,292 @@ jobs:
               return block;
           }
 
+          // --- compact rendering of large tool results for the 0.3B model ---
+          // A connector result such as ikuai_online_users is a 50 KB JSON array with
+          // dozens of verbose fields per device; the device budget only fits ~160 tokens.
+          // Pick the first few array items and keep only short scalar fields (preferring
+          // ip/mac/host/name/... keys) plus the top-level total, so the model can give a
+          // factual summary instead of guessing.
+          static const char* const kSummaryPreferredKeys[] = {
+              "ip_addr", "ip", "ipv4", "hostname", "host", "termname", "name", "comment",
+              "mac", "client_type", "client_vendor", "vendor", "interface", "online",
+              "status", "ssid", "uptime", "last_seen", "port", "state"
+          };
+
+          static bool IsKnownSummaryKey(const std::string& key) {
+              std::string k = LowerAsciiCopy(key);
+              for (size_t i = 0; i < sizeof(kSummaryPreferredKeys) / sizeof(kSummaryPreferredKeys[0]); ++i) {
+                  if (k == kSummaryPreferredKeys[i]) { return true; }
+              }
+              return false;
+          }
+
+          static void CollectCompactResultLines(const json& node, int depth,
+                                                std::vector<std::string>& lines, std::string& total_note) {
+              if (depth > 4 || lines.size() >= 6) { return; }
+              if (node.is_object()) {
+                  if (total_note.empty() && node.contains("total") && node["total"].is_number_integer()) {
+                      total_note = "total=" + std::to_string(node["total"].get<long long>());
+                  }
+                  for (auto it = node.begin(); it != node.end(); ++it) {
+                      if (!it.value().is_array() || it.value().empty() || !it.value()[0].is_object()) { continue; }
+                      const size_t count = it.value().size() < 6 ? it.value().size() : 6;
+                      for (size_t i = 0; i < count && lines.size() < 6; ++i) {
+                          const json& item = it.value()[i];
+                          if (!item.is_object()) { continue; }
+                          std::string line;
+                          int fields = 0;
+                          auto append_field = [&](const std::string& key, const json& value) {
+                              if (fields >= 6) { return; }
+                              if (value.is_string()) {
+                                  std::string val = value.get<std::string>();
+                                  if (val.empty() || val == "--") { return; }
+                                  if (val.size() > 28) { val = val.substr(0, 28); }
+                                  line += (line.empty() ? "" : " ") + key + "=" + val;
+                                  ++fields;
+                              } else if (value.is_number() || value.is_boolean()) {
+                                  line += (line.empty() ? "" : " ") + key + "=" + value.dump();
+                                  ++fields;
+                              }
+                          };
+                          // Preferred keys first, in importance order (ip, host, mac, type...).
+                          for (size_t pk = 0; pk < sizeof(kSummaryPreferredKeys) / sizeof(kSummaryPreferredKeys[0]) && fields < 6; ++pk) {
+                              if (item.contains(kSummaryPreferredKeys[pk])) {
+                                  append_field(kSummaryPreferredKeys[pk], item[kSummaryPreferredKeys[pk]]);
+                              }
+                          }
+                          // Remaining short scalar fields only if room is left.
+                          for (auto f = item.begin(); f != item.end() && fields < 6; ++f) {
+                              if (IsKnownSummaryKey(f.key())) { continue; }
+                              append_field(f.key(), f.value());
+                          }
+                          if (!line.empty()) { lines.push_back("- " + line); }
+                      }
+                      return;
+                  }
+                  for (auto it = node.begin(); it != node.end(); ++it) {
+                      if (it.value().is_object() || it.value().is_array()) {
+                          CollectCompactResultLines(it.value(), depth + 1, lines, total_note);
+                          if (!lines.empty()) { return; }
+                      }
+                  }
+              } else if (node.is_array()) {
+                  for (size_t i = 0; i < node.size() && i < 6 && lines.empty(); ++i) {
+                      CollectCompactResultLines(node[i], depth + 1, lines, total_note);
+                  }
+              }
+          }
+
+          static std::string HeadWithinUnits(const std::string& s, int max_units) {
+              if (CountTokenUnits(s) <= max_units) { return s; }
+              return HeadWithinBudget(s, max_units / 4);
+          }
+
+          static std::string CompactToolResultForModel(const std::string& content, int max_units) {
+              if (CountTokenUnits(content) <= max_units) { return content; }
+              const json parsed = json::parse(content, nullptr, false);
+              if (!parsed.is_discarded()) {
+                  std::vector<std::string> lines;
+                  std::string total_note;
+                  CollectCompactResultLines(parsed, 0, lines, total_note);
+                  if (!lines.empty()) {
+                      std::string out;
+                      if (!total_note.empty()) { out = total_note + "\n"; }
+                      for (size_t i = 0; i < lines.size(); ++i) { out += lines[i] + "\n"; }
+                      out = HeadWithinUnits(out, max_units);
+                      return TrimToolJsonText(out);
+                  }
+              }
+              return HeadWithinBudget(content, max_units / 4);
+          }
+
+          // Tool-mode prompt guard: keep the system head, the newest user query and the
+          // trailing assistant/tool messages (tool results are what the model must
+          // summarize next). Older history is dropped first.
+          static json GuardToolsPromptForDevice(const json& messages) {
+              if (!messages.is_array()) { return messages; }
+              const int prompt_budget = GetMlsPromptBudgetTokens();
+              int units = 256;  // template overhead
+              for (size_t i = 0; i < messages.size(); ++i) {
+                  const auto& m = messages[i];
+                  if (m.is_object() && m.contains("content") && m["content"].is_string()) {
+                      units += CountTokenUnits(m["content"].get<std::string>());
+                  }
+              }
+              if (units <= prompt_budget * 4) { return messages; }
+
+              const int kTemplateUnits = 256;
+              const int kSystemBudgetTokens = 48;
+              const int kQueryCapUnits = 384;    // ~96 tokens
+              const int kToolCapUnits = 512;     // ~128 tokens of tool JSON (head kept)
+              const int kAssistantCapUnits = 320;
+              const int kMaxTailMessages = 6;
+
+              std::string system_text;
+              for (size_t i = 0; i < messages.size(); ++i) {
+                  const auto& m = messages[i];
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+                      m["role"].get<std::string>() != "system" ||
+                      !m.contains("content") || !m["content"].is_string()) { continue; }
+                  const std::string c = m["content"].get<std::string>();
+                  if (c.empty()) { continue; }
+                  if (!system_text.empty()) { system_text += "\n"; }
+                  system_text += c;
+              }
+              const std::string kept_system = HeadWithinBudget(system_text, kSystemBudgetTokens);
+              int budget_units = prompt_budget * 4 - kTemplateUnits - CountTokenUnits(kept_system);
+              if (budget_units < 256) { budget_units = 256; }
+
+              int last_user = -1;
+              for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
+                  const auto& m = messages[i];
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+                      !m.contains("content") || !m["content"].is_string()) { continue; }
+                  if (m["role"].get<std::string>() == "user" && !m["content"].get<std::string>().empty()) {
+                      last_user = i;
+                      break;
+                  }
+              }
+
+              json out = json::array();
+              if (!kept_system.empty()) {
+                  json sm;
+                  sm["role"] = "system";
+                  sm["content"] = kept_system;
+                  out.push_back(sm);
+              }
+
+              // Reserve the query first so trailing messages cannot squeeze it out.
+              std::string query_text;
+              const int tail_start = (last_user >= 0) ? last_user + 1 : 0;
+              if (last_user >= 0) {
+                  const std::string raw = messages[last_user]["content"].get<std::string>();
+                  const std::string q = ExtractUserQueryBlocks(raw);
+                  query_text = q.empty() ? raw : q;
+                  int qcap = kQueryCapUnits;
+                  if (qcap > budget_units) { qcap = budget_units; }
+                  if (CountTokenUnits(query_text) > qcap) { query_text = TailWithinBudget(query_text, qcap / 4); }
+                  budget_units -= CountTokenUnits(query_text);
+                  json um;
+                  um["role"] = "user";
+                  um["content"] = query_text;
+                  out.push_back(um);
+              }
+
+              // Keep trailing assistant/tool messages, newest last, within the leftover budget.
+              std::vector<json> tail_rev;
+              for (int i = static_cast<int>(messages.size()) - 1;
+                   i >= tail_start && budget_units > 0 && static_cast<int>(tail_rev.size()) < kMaxTailMessages;
+                   --i) {
+                  const auto& m = messages[i];
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+                      !m.contains("content") || !m["content"].is_string()) { continue; }
+                  const std::string role = m["role"].get<std::string>();
+                  if (role != "assistant" && role != "tool" && role != "user") { continue; }
+                  std::string c = m["content"].get<std::string>();
+                  if (role == "user") {
+                      const std::string q = ExtractUserQueryBlocks(c);
+                      if (!q.empty()) { c = q; }
+                  }
+                  if (c.empty()) { continue; }
+                  const int cap = (role == "tool") ? kToolCapUnits : (role == "assistant" ? kAssistantCapUnits : kQueryCapUnits);
+                  int limit = cap;
+                  if (limit > budget_units) { limit = budget_units; }
+                  if (CountTokenUnits(c) > limit) {
+                      if (role == "assistant") { c = TailWithinBudget(c, limit / 4); }
+                      else if (role == "tool") { c = CompactToolResultForModel(c, limit); }
+                      else { c = TailWithinBudget(c, limit / 4); }
+                  }
+                  const int cu = CountTokenUnits(c);
+                  if (cu <= 0) { continue; }
+                  json km;
+                  km["role"] = role;
+                  km["content"] = c;
+                  tail_rev.push_back(km);
+                  budget_units -= cu;
+              }
+              for (int i = static_cast<int>(tail_rev.size()) - 1; i >= 0; --i) {
+                  out.push_back(tail_rev[i]);
+              }
+              std::cout << "[prompt-guard] tools mode: prompt ~" << (units / 4) << " tokens, kept msgs="
+                        << out.size() << " (query=" << query_text.substr(0, 80) << ")" << std::endl;
+              return out;
+          }
+
+          // True when the conversation already carries a tool result for the current
+          // turn (a role="tool" message after the newest user message). The next reply
+          // should summarize that result in plain text instead of calling a tool again.
+          static bool HasCurrentTurnToolResult(const json& messages) {
+              if (!messages.is_array()) { return false; }
+              for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
+                  const auto& m = messages[i];
+                  if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) { continue; }
+                  const std::string role = m["role"].get<std::string>();
+                  if (role == "tool") { return true; }
+                  if (role == "user") { return false; }
+              }
+              return false;
+          }
+
           static json InjectToolsIntoMessages(const json& messages, const json& tools, bool required) {
-              const std::string block = BuildToolsSystemBlock(tools, required);
               json out = messages.is_array() ? messages : json::array();
+              if (!required && HasCurrentTurnToolResult(out)) {
+                  // Tool result already present. A 0.3B model summarizes far more reliably
+                  // when the digest sits in the user turn with an explicit instruction, so
+                  // the follow-up prompt becomes [system, user(query + digest)]. This also
+                  // drops the large tool block and raw tool JSON, keeping prefill short.
+                  std::string raw_tool;
+                  for (int i = static_cast<int>(out.size()) - 1; i >= 0; --i) {
+                      const auto& m = out[i];
+                      if (m.is_object() && m.contains("role") && m["role"].is_string() &&
+                          m["role"].get<std::string>() == "tool" &&
+                          m.contains("content") && m["content"].is_string()) {
+                          raw_tool = m["content"].get<std::string>();
+                          break;
+                      }
+                  }
+                  const std::string digest = CompactToolResultForModel(raw_tool, 512);
+                  std::string query;
+                  for (int i = static_cast<int>(out.size()) - 1; i >= 0; --i) {
+                      const auto& m = out[i];
+                      if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+                          m["role"].get<std::string>() != "user" ||
+                          !m.contains("content") || !m["content"].is_string()) { continue; }
+                      const std::string raw = m["content"].get<std::string>();
+                      const std::string q = ExtractUserQueryBlocks(raw);
+                      query = q.empty() ? raw : q;
+                      break;
+                  }
+                  json result = json::array();
+                  if (!out.empty() && out[0].is_object() && out[0].contains("role") && out[0]["role"].is_string() &&
+                      out[0]["role"].get<std::string>() == "system" && out[0].contains("content") && out[0]["content"].is_string()) {
+                      result.push_back(out[0]);
+                  }
+                  std::string user_text = query;
+                  if (!user_text.empty()) { user_text += "\n\n"; }
+                  user_text += "工具已返回结果（total 表示总数）：\n" + digest + "\n\n";
+                  const bool looks_like_list = digest.find("total=") != std::string::npos ||
+                                               digest.find("ip_addr=") != std::string::npos ||
+                                               digest.find("ip=") != std::string::npos;
+                  if (looks_like_list) {
+                      user_text += "请直接回答：在线设备或条目共多少（total），并列出其中3个设备的IP和名称。不要编造，不超过120字，说完就结束。";
+                  } else {
+                      user_text += "请直接回答用户的问题：说明数量或结论，并列举2到3个要点。不要编造，不超过120字，说完就结束。";
+                  }
+                  json um;
+                  um["role"] = "user";
+                  um["content"] = user_text;
+                  result.push_back(um);
+                  json sys;
+                  if (result.empty() || result[0]["role"].get<std::string>() != "system") {
+                      sys["role"] = "system";
+                      sys["content"] = "You are WorkBuddy, a helpful AI assistant.";
+                      result.insert(result.begin(), sys);
+                  }
+                  return result;
+              }
+              const std::string query = ExtractLatestUserText(out);
+              const std::string block = BuildToolsSystemBlock(tools, required, query);
               bool merged = false;
               if (!out.empty() && out[0].is_object() && out[0].contains("role") && out[0]["role"].is_string() &&
                   out[0]["role"].get<std::string>() == "system" && out[0].contains("content") && out[0]["content"].is_string()) {
@@ -784,11 +1280,11 @@ jobs:
               if (name.empty()) { return false; }
               if (args.is_string()) {
                   const std::string raw = args.get<std::string>();
+                  json wrapped = json::object();
                   const json parsed = json::parse(raw, nullptr, false);
                   if (!parsed.is_discarded() && parsed.is_object()) {
                       args = parsed;
                   } else {
-                      json wrapped = json::object();
                       wrapped["input"] = raw;
                       args = wrapped;
                   }
@@ -814,8 +1310,8 @@ jobs:
                   if (parsed.is_discarded()) { return false; }
               }
               if (parsed.is_array()) {
-                  for (size_t i = 0; i < parsed.size(); ++i) {
-                      if (ParseToolCallObject(parsed[i], out)) { return true; }
+                  for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+                      if (ParseToolCallObject(*it, out)) { return true; }
                   }
                   return false;
               }
@@ -880,7 +1376,106 @@ jobs:
               text_without = found ? TrimToolJsonText(remaining) : text;
               return found;
           }
-          // --- end P0 tool-calling protocol ---
+
+          // --- schema repair for weak-model tool calls ---
+          static bool JsonValueMatchesType(const json& v, const std::string& type_name) {
+              if (type_name.empty()) { return true; }
+              if (type_name == "string") { return v.is_string(); }
+              if (type_name == "integer") { return v.is_number_integer(); }
+              if (type_name == "number") { return v.is_number(); }
+              if (type_name == "boolean") { return v.is_boolean(); }
+              if (type_name == "array") { return v.is_array(); }
+              if (type_name == "object") { return v.is_object(); }
+              if (type_name == "null") { return v.is_null(); }
+              return true;
+          }
+
+          // Drop keys that are not declared in the tool schema (additionalProperties:false
+          // connectors such as ikuai reject hallucinated arguments) and reject values with
+          // the wrong JSON type. Tools with an empty schema keep their arguments as-is.
+          static json SanitizeToolArguments(const json& args, const json& schema) {
+              if (!args.is_object() || !schema.is_object()) { return args; }
+              if (schema.contains("properties") && schema["properties"].is_object()) {
+                  const auto& props = schema["properties"];
+                  if (props.empty()) {
+                      bool additional = true;
+                      if (schema.contains("additionalProperties") && schema["additionalProperties"].is_boolean()) {
+                          additional = schema["additionalProperties"].get<bool>();
+                      }
+                      return additional ? args : json::object();
+                  }
+                  json out = json::object();
+                  for (auto it = args.begin(); it != args.end(); ++it) {
+                      if (!props.contains(it.key())) { continue; }
+                      std::string type_name;
+                      const json& ps = props[it.key()];
+                      if (ps.is_object() && ps.contains("type") && ps["type"].is_string()) {
+                          type_name = ps["type"].get<std::string>();
+                      }
+                      if (JsonValueMatchesType(it.value(), type_name)) { out[it.key()] = it.value(); }
+                  }
+                  return out;
+              }
+              return args;
+          }
+
+          // Look up a tool definition by exact name, then by a loose key (case, '-', '_'
+          // and namespace prefix ignored). Returns the "function" object or nullptr.
+          static const json* ResolveToolFunction(const json& tools, std::string& name) {
+              if (!tools.is_array()) { return nullptr; }
+              for (size_t i = 0; i < tools.size(); ++i) {
+                  const json& t = tools[i];
+                  if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) { continue; }
+                  const json& fn = t["function"];
+                  if (fn.contains("name") && fn["name"].is_string() && fn["name"].get<std::string>() == name) { return &fn; }
+              }
+              const std::string key = NormalizeToolKey(name);
+              if (key.empty()) { return nullptr; }
+              const json* match = nullptr;
+              std::string match_name;
+              for (size_t i = 0; i < tools.size(); ++i) {
+                  const json& t = tools[i];
+                  if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) { continue; }
+                  const json& fn = t["function"];
+                  if (!fn.contains("name") || !fn["name"].is_string()) { continue; }
+                  const std::string tn = fn["name"].get<std::string>();
+                  std::string short_name = tn;
+                  const size_t sep = tn.rfind("__");
+                  if (sep != std::string::npos) { short_name = tn.substr(sep + 2); }
+                  if (NormalizeToolKey(tn) == key || NormalizeToolKey(short_name) == key) {
+                      if (match != nullptr && match_name != tn) { return nullptr; }  // ambiguous
+                      match = &fn;
+                      match_name = tn;
+                  }
+              }
+              if (match != nullptr) { name = match_name; }
+              return match;
+          }
+
+          static void NormalizeToolCalls(json& calls, const json& tools) {
+              if (!calls.is_array() || !tools.is_array()) { return; }
+              for (size_t i = 0; i < calls.size(); ++i) {
+                  json& call = calls[i];
+                  if (!call.is_object() || !call.contains("function") || !call["function"].is_object()) { continue; }
+                  json& fn = call["function"];
+                  if (!fn.contains("name") || !fn["name"].is_string()) { continue; }
+                  std::string name = fn["name"].get<std::string>();
+                  const json* def = ResolveToolFunction(tools, name);
+                  fn["name"] = name;
+                  if (def == nullptr) { continue; }
+                  if (!def->contains("parameters") || !(*def)["parameters"].is_object()) { continue; }
+                  if (!fn.contains("arguments")) { continue; }
+                  json args = json::object();
+                  if (fn["arguments"].is_string()) {
+                      const json parsed = json::parse(fn["arguments"].get<std::string>(), nullptr, false);
+                      if (!parsed.is_discarded() && parsed.is_object()) { args = parsed; }
+                  } else if (fn["arguments"].is_object()) {
+                      args = fn["arguments"];
+                  }
+                  fn["arguments"] = SanitizeToolArguments(args, (*def)["parameters"]).dump();
+              }
+          }
+          // --- end P1 tool-calling protocol ---
 
           '''
 
@@ -968,15 +1563,21 @@ jobs:
                         tool_choice_required = true;
                     }
                 }
-                json messages = GuardPromptForDevice(request_json["messages"], !tools_enabled);
+                json tools_for_request = json::array();
                 if (tools_enabled) {
-                    messages = InjectToolsIntoMessages(messages, request_json["tools"], tool_choice_required);
+                    tools_for_request = request_json["tools"];
+                }
+                json messages = tools_enabled
+                    ? GuardToolsPromptForDevice(request_json["messages"])
+                    : GuardPromptForDevice(request_json["messages"], true);
+                if (tools_enabled) {
+                    messages = InjectToolsIntoMessages(messages, tools_for_request, tool_choice_required);
                 }
                 std::cout<<"received messages:"<<messages.dump(0)<<std::endl;
           '''
 
           NEW_NONSTREAM = r'''          bool truncated = false;
-                    Answer(llm, messages, [&res, model, llm, &truncated, tools_enabled](const std::string& answer) {
+                    Answer(llm, messages, [&res, model, llm, &truncated, tools_enabled, tools_for_request](const std::string& answer) {
                         const auto* ctx = llm->getContext();
                         int prompt_tokens = ctx ? ctx->prompt_len : 0;
                         int completion_tokens = ctx ? static_cast<int>(ctx->output_tokens.size()) : 0;
@@ -985,6 +1586,7 @@ jobs:
                         if (tools_enabled) {
                             std::string text_without;
                             if (ExtractToolCalls(answer, tool_calls, text_without)) {
+                                NormalizeToolCalls(tool_calls, tools_for_request);
                                 content = text_without;
                             }
                         }
@@ -1030,7 +1632,7 @@ jobs:
 
           NEW_STREAMING = r'''      res.set_chunked_content_provider(
                       "text/event-stream",
-                      [llm, messages, model, new_tokens_limit, inflight_slot, tools_enabled, this](size_t /*offset*/, httplib::DataSink &sink) {
+                      [llm, messages, model, new_tokens_limit, inflight_slot, tools_enabled, tools_for_request, this](size_t /*offset*/, httplib::DataSink &sink) {
                           bool truncated = false;
                           auto write_sse = [&](const json& delta, const std::string& finish_reason) {
                               json sse_json = {
@@ -1060,6 +1662,7 @@ jobs:
                                   json tool_calls = json::array();
                                   std::string text_without;
                                   if (ExtractToolCalls(buffered, tool_calls, text_without)) {
+                                      NormalizeToolCalls(tool_calls, tools_for_request);
                                       json delta_calls = json::array();
                                       for (size_t i = 0; i < tool_calls.size(); ++i) {
                                           json d = tool_calls[i];
@@ -1203,7 +1806,7 @@ jobs:
               text = replace_once(
                   text,
                   '#include "mls_server.hpp"',
-                  '#include "mls_server.hpp"\n#include <cstdlib>\n#include <atomic>\n#include <memory>',
+                  '#include "mls_server.hpp"\n#include <cstdlib>\n#include <atomic>\n#include <memory>\n#include <algorithm>\n#include <vector>',
                   "include",
               )
               text = replace_once(text, 'namespace mls {\n', 'namespace mls {\n\n' + HELPER, "helpers")
