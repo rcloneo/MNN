@@ -148,6 +148,18 @@ jobs:
               return out;
           }
 
+          // Appended to the newest user message on every request by default: a 0.3B
+          // model tends to enumerate endlessly and gets cut by max_new_tokens, which clients
+          // surface as a half-finished answer. Asking for brevity makes it emit <eop> early.
+          // Env MNN_MLS_BREVITY_HINT: unset => built-in hint; empty => disabled; other => custom.
+          static std::string GetTrimmedPromptHint() {
+              const char* env = std::getenv("MNN_MLS_BREVITY_HINT");
+              if (env != nullptr) {
+                  return std::string(env);
+              }
+              return std::string("（请用简洁的要点回答，总长度控制在 200 字以内，不要长篇展开。）");
+          }
+
           static json GuardPromptForDevice(const json& messages) {
               if (!messages.is_array()) {
                   return messages;
@@ -163,8 +175,24 @@ jobs:
                       last_user = static_cast<int>(i);
                   }
               }
+              const std::string brevity_hint = GetTrimmedPromptHint();
               if (units <= kPromptTokenBudget * 4) {
-                  return messages;
+                  if (brevity_hint.empty()) {
+                      return messages;
+                  }
+                  json out = messages;
+                  for (int i = static_cast<int>(out.size()) - 1; i >= 0; --i) {
+                      if (!out[i].is_object() || !out[i].contains("role") || !out[i]["role"].is_string() ||
+                          out[i]["role"].get<std::string>() != "user" ||
+                          !out[i].contains("content") || !out[i]["content"].is_string()) { continue; }
+                      std::string content = out[i]["content"].get<std::string>();
+                      if (content.find(brevity_hint) == std::string::npos) {
+                          content += "\n\n" + brevity_hint;
+                          out[i]["content"] = content;
+                      }
+                      break;
+                  }
+                  return out;
               }
               std::string role = "user";
               std::string text;
@@ -187,7 +215,10 @@ jobs:
                       }
                   }
               }
-              text = TailWithinBudget(text, kPromptTokenBudget - 64);
+              text = TailWithinBudget(text, kPromptTokenBudget - 96);
+              if (!brevity_hint.empty() && text.find(brevity_hint) == std::string::npos) {
+                  text += "\n\n" + brevity_hint;
+              }
               std::cout << "[prompt-guard] prompt ~" << (units / 4) << " tokens, kept "
                         << text.size() << " chars: " << text.substr(0, 160) << std::endl;
               json trimmed = json::array();
@@ -199,6 +230,81 @@ jobs:
           }
           // --- end S905Y2 prompt guard ---
 
+          // --- S905Y2 generation-length limits (runtime adjustable, like the API key) ---
+          // Precedence: request max_tokens / max_completion_tokens > env MNN_MLS_MAX_NEW_TOKENS
+          // > config.json max_new_tokens. Every positive value is clamped to [32, cap].
+          // cap = env MNN_MLS_MAX_TOKENS_CAP: default 512, hard range 32..2048; empty /
+          // non-numeric / non-positive values fall back to 512.
+          // env MNN_MLS_MAX_NEW_TOKENS: empty / non-numeric / non-positive => -1 (defer to config.json).
+          static const int kMlsMinNewTokens = 32;
+          static const int kMlsDefaultMaxTokensCap = 512;
+          static const int kMlsHardMaxTokensCap = 2048;
+
+          static int GetMlsMaxTokensCap() {
+              const char* env = std::getenv("MNN_MLS_MAX_TOKENS_CAP");
+              if (env == nullptr || *env == '\0') {
+                  return kMlsDefaultMaxTokensCap;
+              }
+              char* end = nullptr;
+              long value = std::strtol(env, &end, 10);
+              if (end == env || *end != '\0' || value <= 0) {
+                  return kMlsDefaultMaxTokensCap;
+              }
+              if (value < kMlsMinNewTokens) { value = kMlsMinNewTokens; }
+              if (value > kMlsHardMaxTokensCap) { value = kMlsHardMaxTokensCap; }
+              return static_cast<int>(value);
+          }
+
+          static int ClampMlsNewTokens(long value) {
+              if (value < kMlsMinNewTokens) { value = kMlsMinNewTokens; }
+              const int cap = GetMlsMaxTokensCap();
+              if (value > cap) { value = cap; }
+              return static_cast<int>(value);
+          }
+
+          static int GetMlsNewTokensDefault() {
+              const char* env = std::getenv("MNN_MLS_MAX_NEW_TOKENS");
+              if (env == nullptr || *env == '\0') {
+                  return -1;
+              }
+              char* end = nullptr;
+              long value = std::strtol(env, &end, 10);
+              if (end == env || *end != '\0' || value <= 0) {
+                  return -1;
+              }
+              return ClampMlsNewTokens(value);
+          }
+          // --- end S905Y2 generation-length limits ---
+
+          // --- S905Y2 admission control: atomic 1+1 slots (1 running + 1 queued) ---
+          // Each request can hold the single LLM mutex for up to ~40 s; without a cap, 8 worker
+          // threads all block and the server looks dead. A slot is reserved atomically at the
+          // handler entrance (shared with the streaming provider) and released on completion:
+          // at most 2 requests are admitted; the 3rd is rejected immediately with 429.
+          static std::atomic<int> g_mls_inflight_generations{0};
+          static const int kMaxInflightGenerations = 2;
+
+          static bool TryAcquireMlsGenerationSlot() {
+              int cur = g_mls_inflight_generations.load();
+              while (cur < kMaxInflightGenerations) {
+                  if (g_mls_inflight_generations.compare_exchange_weak(cur, cur + 1)) {
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          struct MlsInflightGuard {
+              bool held;
+              explicit MlsInflightGuard(bool acquire) : held(false) {
+                  if (acquire) { held = TryAcquireMlsGenerationSlot(); }
+              }
+              ~MlsInflightGuard() {
+                  if (held) { g_mls_inflight_generations.fetch_sub(1); }
+              }
+              MlsInflightGuard(const MlsInflightGuard&) = delete;
+              MlsInflightGuard& operator=(const MlsInflightGuard&) = delete;
+          };
           // --- end API Key authentication ---
 
           '''
@@ -247,13 +353,27 @@ jobs:
                       'const OPENAI_API_KEY = "";  // enter the API key configured in /system/mnn-pocket/api_key',
                       "html-key",
                   )
+                  hpp_text = replace_once(
+                      hpp_text,
+                      'void Answer(MNN::Transformer::Llm* llm, const json &messages, std::function<void(const std::string&)> on_result);\n',
+                      'void Answer(MNN::Transformer::Llm* llm, const json &messages, std::function<void(const std::string&)> on_result,\n'
+                      '              bool* truncated = nullptr, int max_new_tokens = -1);\n',
+                      "hpp-answer-signature",
+                  )
+                  hpp_text = replace_once(
+                      hpp_text,
+                      'std::function<void(const std::string&, bool end)> on_partial);\n',
+                      'std::function<void(const std::string&, bool end)> on_partial,\n'
+                      '                     bool* truncated = nullptr, int max_new_tokens = -1);\n',
+                      "hpp-stream-signature",
+                  )
                   hpp.write_text(hpp_text, encoding="utf-8")
                   print(f"patched: {hpp}")
 
               text = replace_once(
                   text,
                   '#include "mls_server.hpp"',
-                  '#include "mls_server.hpp"\n#include <cstdlib>',
+                  '#include "mls_server.hpp"\n#include <cstdlib>\n#include <atomic>\n#include <memory>',
                   "include",
               )
               text = replace_once(text, 'namespace mls {\n', 'namespace mls {\n\n' + HELPER, "helpers")
@@ -324,6 +444,194 @@ jobs:
                   '      json messages = GuardPromptForDevice(request_json["messages"]);\n'
                   '      std::cout<<"received messages:"',
                   "prompt-guard",
+              )
+
+              # --- generation-length accounting: finish_reason + truncated answer delivery ---
+              # 1) non-streaming Answer(): detect <eop> (only emitted on real stop token),
+              #    report truncation to caller, and still deliver the partial answer.
+              text = replace_once(
+                  text,
+                  'void MlsServer::Answer(MNN::Transformer::Llm* llm, const json &messages, std::function<void(const std::string&)> on_result) {',
+                  'void MlsServer::Answer(MNN::Transformer::Llm* llm, const json &messages, std::function<void(const std::string&)> on_result, bool* truncated, int max_new_tokens) {\n',
+                  "answer-signature",
+              )
+              text = replace_once(
+                  text,
+                  '  std::stringstream response_buffer;\n'
+                  '  Utf8StreamProcessor processor([&response_buffer, on_result](const std::string& utf8Char) {\n',
+                  '  std::stringstream response_buffer;\n'
+                  '  bool saw_eop = false;\n'
+                  '  Utf8StreamProcessor processor([&response_buffer, on_result, &saw_eop](const std::string& utf8Char) {\n',
+                  "answer-eop-capture",
+              )
+              text = replace_once(
+                  text,
+                  '    } else {\n'
+                  '        std::string response_result =  response_buffer.str();\n'
+                  '        on_result(response_result);\n',
+                  '    } else {\n'
+                  '        saw_eop = true;\n'
+                  '        std::string response_result =  response_buffer.str();\n'
+                  '        on_result(response_result);\n',
+                  "answer-eop-set",
+              )
+              text = replace_once(
+                  text,
+                  '  std::ostream output_ostream(&stream_buffer);std::lock_guard<std::mutex> lock(llm_mutex_);\n'
+                  '  llm->response(this->is_r1_ ? ConvertToR1(prompts) : prompts, &output_ostream, "<eop>");\n',
+                  '  std::ostream output_ostream(&stream_buffer);std::lock_guard<std::mutex> lock(llm_mutex_);\n'
+                  '  llm->response(this->is_r1_ ? ConvertToR1(prompts) : prompts, &output_ostream, "<eop>", max_new_tokens);\n'
+                  '  if (!saw_eop) {\n'
+                  '      if (truncated != nullptr) { *truncated = true; }\n'
+                  '      on_result(response_buffer.str());\n'
+                  '  }\n',
+                  "answer-truncated",
+              )
+
+              # 2) streaming AnswerStreaming(): same accounting, final empty chunk carries finish_reason.
+              text = replace_once(
+                  text,
+                  'void MlsServer::AnswerStreaming(MNN::Transformer::Llm* llm,\n'
+                  '                     const json& messages,\n'
+                  '                     std::function<void(const std::string&, bool end)> on_partial) {',
+                  'void MlsServer::AnswerStreaming(MNN::Transformer::Llm* llm,\n'
+                  '                     const json& messages,\n'
+                  '                     std::function<void(const std::string&, bool end)> on_partial,\n'
+                  '                     bool* truncated, int max_new_tokens) {\n',
+                  "stream-signature",
+              )
+              text = replace_once(
+                  text,
+                  '    std::string answer = "";\n'
+                  '    Utf8StreamProcessor processor([&on_partial, &answer](const std::string &utf8Char) {\n',
+                  '    std::string answer = "";\n'
+                  '    bool saw_eop = false;\n'
+                  '    Utf8StreamProcessor processor([&on_partial, &answer, &saw_eop](const std::string &utf8Char) {\n',
+                  "stream-eop-capture",
+              )
+              text = replace_once(
+                  text,
+                  '        if (is_eop) {\n'
+                  '            std::string response_result = answer;\n',
+                  '        if (is_eop) {\n'
+                  '            saw_eop = true;\n'
+                  '            std::string response_result = answer;\n',
+                  "stream-eop-set",
+              )
+              text = replace_once(
+                  text,
+                  '    std::ostream output_ostream(&stream_buffer);\n'
+                  '    std::lock_guard<std::mutex> lock(llm_mutex_);\n'
+                  '    llm->response(this->is_r1_ ? ConvertToR1(prompts) : prompts, &output_ostream, "<eop>");\n'
+                  '}\n',
+                  '    std::ostream output_ostream(&stream_buffer);\n'
+                  '    std::lock_guard<std::mutex> lock(llm_mutex_);\n'
+                  '    llm->response(this->is_r1_ ? ConvertToR1(prompts) : prompts, &output_ostream, "<eop>", max_new_tokens);\n'
+                  '    if (!saw_eop) {\n'
+                  '        if (truncated != nullptr) { *truncated = true; }\n'
+                  '        on_partial("", true);\n'
+                  '    }\n'
+                  '}\n',
+                  "stream-truncated",
+              )
+
+              # 3) request-level max_tokens / max_completion_tokens (clamped to this device's safe range)
+              text = replace_once(
+                  text,
+                  '      bool stream = request_json.value("stream", false);\n',
+                  '      bool stream = request_json.value("stream", false);\n'
+                  '      const int max_tokens_cap = GetMlsMaxTokensCap();\n'
+                  '      int new_tokens_limit = -1;\n'
+                  '      if (request_json.contains("max_tokens") && request_json["max_tokens"].is_number_integer()) {\n'
+                  '          new_tokens_limit = request_json["max_tokens"].get<int>();\n'
+                  '      } else if (request_json.contains("max_completion_tokens") && request_json["max_completion_tokens"].is_number_integer()) {\n'
+                  '          new_tokens_limit = request_json["max_completion_tokens"].get<int>();\n'
+                  '      }\n'
+                  '      if (new_tokens_limit > 0) {\n'
+                  '          if (new_tokens_limit < 32) { new_tokens_limit = 32; }\n'
+                  '          if (new_tokens_limit > max_tokens_cap) { new_tokens_limit = max_tokens_cap; }\n'
+                  '      } else {\n'
+                  '          new_tokens_limit = GetMlsNewTokensDefault();\n'
+                  '      }\n',
+                  "max-tokens-parse",
+              )
+
+              # 3b) admission control: bound concurrent generations, reject overflow fast with 429
+              text = replace_once(
+                  text,
+                  '      } else {\n'
+                  '          new_tokens_limit = GetMlsNewTokensDefault();\n'
+                  '      }\n'
+                  '      if (!stream) {\n',
+                  '      } else {\n'
+                  '          new_tokens_limit = GetMlsNewTokensDefault();\n'
+                  '      }\n'
+                  '      std::shared_ptr<MlsInflightGuard> inflight_slot = std::make_shared<MlsInflightGuard>(true);\n'
+                  '      if (!inflight_slot->held) {\n'
+                  '          res.status = 429;\n'
+                  '          res.set_header("Retry-After", "5");\n'
+                  '          res.set_content("{\\"error\\":\\"Server busy: too many concurrent generations, retry later.\\",\\"type\\":\\"rate_limit_error\\"}", "application/json");\n'
+                  '          return;\n'
+                  '      }\n'
+                  '      if (!stream) {\n',
+                  "admission-control",
+              )
+
+              # 4) non-stream response: real finish_reason + real usage, pass &truncated / limit
+              text = replace_once(
+                  text,
+                  '          Answer(llm, messages, [&res, model](const std::string& answer) {\n',
+                  '          bool truncated = false;\n'
+                  '          Answer(llm, messages, [&res, model, llm, &truncated](const std::string& answer) {\n'
+                  '              const auto* ctx = llm->getContext();\n'
+                  '              int prompt_tokens = ctx ? ctx->prompt_len : 0;\n'
+                  '              int completion_tokens = ctx ? static_cast<int>(ctx->output_tokens.size()) : 0;\n',
+                  "nonstream-answer-call",
+              )
+              text = replace_once(
+                  text,
+                  '{"finish_reason", "stop"}',
+                  '{"finish_reason", truncated ? "length" : "stop"}',
+                  "nonstream-finish-reason",
+              )
+              text = replace_once(
+                  text,
+                  '                  {"prompt_tokens", 10},\n'
+                  '                  {"completion_tokens", 7},\n'
+                  '                  {"total_tokens", 17}\n',
+                  '                  {"prompt_tokens", prompt_tokens},\n'
+                  '                  {"completion_tokens", completion_tokens},\n'
+                  '                  {"total_tokens", prompt_tokens + completion_tokens}\n',
+                  "nonstream-usage",
+              )
+              text = replace_once(
+                  text,
+                  '            res.set_content(response_json.dump(), "application/json");\n'
+                  '          });\n'
+                  '          return;\n',
+                  '            res.set_content(response_json.dump(), "application/json");\n'
+                  '          }, &truncated, new_tokens_limit);\n'
+                  '          return;\n',
+                  "nonstream-answer-args",
+              )
+
+              # 5) streaming response: finish_reason reflects truncation, pass limit + capture
+              text = replace_once(
+                  text,
+                  '            [llm, messages, model, this](size_t /*offset*/, httplib::DataSink &sink) {\n'
+                  '                auto sse_callback = [&, this](const std::string &partial_text, bool end) {\n'
+                  '                    std::string finish_reason = end ? "stop" : "";',
+                  '            [llm, messages, model, new_tokens_limit, inflight_slot, this](size_t /*offset*/, httplib::DataSink &sink) {\n'
+                  '                bool truncated = false;\n'
+                  '                auto sse_callback = [&, this](const std::string &partial_text, bool end) {\n'
+                  '                    std::string finish_reason = end ? (truncated ? "length" : "stop") : "";',
+                  "stream-finish-reason",
+              )
+              text = replace_once(
+                  text,
+                  '                AnswerStreaming(llm, messages, sse_callback);',
+                  '                AnswerStreaming(llm, messages, sse_callback, &truncated, new_tokens_limit);',
+                  "stream-answer-call",
               )
 
               path.write_text(text, encoding="utf-8")
